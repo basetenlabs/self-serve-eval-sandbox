@@ -184,8 +184,14 @@ def grade(panel: Panel, task: Task, agent_patch: str, tests: dict, test_output: 
         user = evidence(task, agent_patch, tests, test_output)
     except OSError as exc:
         return {**record, "error": f"can't read the merged change: {exc}"}
+    return decide(panel, user, record)
+
+
+def decide(panel: Panel, user: str, record: dict, system: str = SYSTEM, chair_prompt: str = CHAIR) -> dict:
+    """Every judge's verdict on the evidence in `user`, then the chair's, added to `record`. Coding attempts
+    and knowledge-work answers (knowledge.py) share it, each with its own prompts."""
     with ThreadPoolExecutor(len(panel.judges)) as pool:
-        votes = list(pool.map(lambda j: {"label": j.name, "model": j.model, "effort": j.effort, **ask(j, SYSTEM, user)},
+        votes = list(pool.map(lambda j: {"label": j.name, "model": j.model, "effort": j.effort, **ask(j, system, user)},
                               panel.judges))
     record["panel"] = votes
     answered = [v for v in votes if not v.get("error")]
@@ -196,7 +202,7 @@ def grade(panel: Panel, task: Task, agent_patch: str, tests: dict, test_output: 
     reviews = "\n".join(f"- {v['label']}: {v['verdict']}. {v['reason']}" if not v.get("error")
                         else f"- {v['label']}: no verdict (it failed to answer)" for v in votes)
     chair = {"label": panel.chair.name, "model": panel.chair.model, "effort": panel.chair.effort,
-             **ask(panel.chair, CHAIR, f"{user}\n\n## The judges' verdicts\n\n{reviews}")}
+             **ask(panel.chair, chair_prompt, f"{user}\n\n## The judges' verdicts\n\n{reviews}")}
     record["chair"] = chair
     if not chair.get("error"):
         return {**record, "verdict": chair["verdict"], "reason": chair["reason"]}

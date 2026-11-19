@@ -86,6 +86,35 @@ class SignInAcrossReleases(unittest.TestCase):
         self.assertEqual(files, ["/data/app/data/access.json"] * 2)
 
 
+class KnowledgeSite(unittest.TestCase):
+    """--site knowledge: the knowledge-work page, its own sandbox, and a smoke test of one graded answer."""
+
+    def test_the_page_and_its_sign_in_know_their_site(self):
+        started = []
+        fake = mock.Mock(processes=lambda sandbox: [], start=lambda sandbox, name, **kw: started.append((name, kw)), key="k", team=None)
+        with mock.patch.object(deploy, "CLIENT", fake), mock.patch.object(deploy, "serving"), mock.patch.object(deploy, "SITE", "knowledge"), \
+                mock.patch.object(deploy, "mail_key", return_value=None), mock.patch.object(deploy, "keychain", return_value=None):
+            deploy.start("box", "https://eval.example", "https://meter.example", {}, f"{deploy.RELEASES}/20261119-080000-aaaaaaa")
+        self.assertEqual({name.rsplit("-", 2)[0]: kw["env"]["PR_EVAL_SITE"] for name, kw in started},
+                         {"pr-eval-page": "knowledge", "pr-eval-sign-in": "knowledge"})
+
+    def test_the_smoke_task_is_a_knowledge_task(self):
+        from eval_sandbox import knowledge
+        self.assertIn(deploy.smoke_task(), {t.id for t in knowledge.load().tasks})
+
+    def test_an_answer_the_judges_graded_passes_whether_or_not_it_was_right(self):
+        answered = {"outcome": "failed", "agent": {"final_message": "Hi Dana, ..."}, "judge": {"verdict": "fail"}}
+        self.assertIsNone(deploy.knowledge_verdict({}, answered))
+        self.assertIsNone(deploy.knowledge_verdict({}, {**answered, "outcome": "solved", "judge": {"verdict": "pass"}}))
+
+    def test_a_missing_answer_or_grade_fails(self):
+        self.assertIn("without an answer", deploy.knowledge_verdict({"status": {"phase": "failed", "detail": "boom"}}, {}))
+        self.assertIn("provider-error", deploy.knowledge_verdict({}, {"outcome": "invalid", "invalid_reason": "provider-error"},
+                                                                  error="401 Unauthorized"))
+        self.assertIn("empty", deploy.knowledge_verdict({}, {"outcome": "failed", "agent": {"final_message": " "}, "judge": {"verdict": "fail"}}))
+        self.assertIn("judges", deploy.knowledge_verdict({}, {"outcome": "failed", "agent": {"final_message": "x"}, "judge": {"error": "429"}}))
+
+
 class SmokeVerdict(unittest.TestCase):
     def test_an_attempt_that_went_end_to_end_passes_whether_or_not_it_solved(self):
         self.assertIsNone(deploy.verdict({}, WENT))

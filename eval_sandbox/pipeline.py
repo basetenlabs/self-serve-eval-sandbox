@@ -24,7 +24,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import config, judge, report, runner, runtime, tasks
+from . import config, judge, knowledge, report, runner, runtime, tasks
 from .config import ROOT
 from .rundir import now, write_json
 
@@ -68,8 +68,12 @@ class Request:
     max_lines: int = tasks.DEFAULT_MAX_LINES
     task_ids: list[str] | None = None  # exactly these task folders instead
     quick: bool = False  # the quick sample: every PR in configs/quick_tasks.toml
+    knowledge: bool = False  # knowledge-work tasks instead of pull requests (knowledge.py)
+    knowledge_tasks: str | None = None  # their file; None: configs/knowledge_tasks.toml
 
     def describe(self) -> str:
+        if self.knowledge:
+            return "the knowledge-work tasks"
         if self.task_ids:
             return f"{len(self.task_ids)} chosen tasks"
         if self.repos or self.pulls:
@@ -122,6 +126,8 @@ def repo_of(task_id: str) -> str:
 def run_repos(meta: dict) -> list[str]:
     """The repositories a run names or has tasks from."""
     request = meta.get("request") or {}
+    if request.get("knowledge"):  # its tasks are documents in a file, not repositories
+        return []
     named = [*(request.get("repos") or []), *(request.get("pulls") or {})]
     ids = [*(meta.get("candidates") or []), *(meta.get("tasks") or []), *(request.get("task_ids") or [])]
     return list(dict.fromkeys([*named, *map(repo_of, ids)]))
@@ -305,9 +311,11 @@ def new_job(request: Request, models: list[config.Model], judge: config.Panel | 
     if (path / "run.json").exists():
         raise SystemExit(f"{path} exists: pass --resume {path} to finish it, or choose another --name")
     path.mkdir(parents=True, exist_ok=True)  # the page makes it first, for the run's log
+    # A knowledge-work run asks each model's API directly: no Claude Code, no sandboxes, no image.
+    where = ({"kind": "knowledge", "harness": "api", "harness_version": None, "backend": "api"} if request.knowledge else
+             {"harness": "claude-code", "harness_version": None, "backend": "baseten", "image": image, "region": region})
     write_json(path / "run.json", {
-        "run_id": run_id, "created_at": now(), "request": asdict(request), "harness": "claude-code",
-        "harness_version": None, "backend": "baseten", "image": image, "region": region,
+        "run_id": run_id, "created_at": now(), "request": asdict(request), **where,
         "attempts": attempts, "models": [m.as_dict() for m in models],
         "judge": judge.as_dict() if judge else None,
         "tasks": [], "tasks_dir": str(tasks_dir.resolve()), "host": platform.platform()})
@@ -317,7 +325,7 @@ def new_job(request: Request, models: list[config.Model], judge: config.Panel | 
 def default_name(request: Request) -> str:
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     named = request.named()
-    return f"{named[0].split('/')[-1] if named else 'quick' if request.quick else 'sample'}-{stamp}"
+    return f"{named[0].split('/')[-1] if named else 'knowledge' if request.knowledge else 'quick' if request.quick else 'sample'}-{stamp}"
 
 
 def find_tasks(request: Request, tasks_dir: Path, on_progress=None) -> list[tasks.Task]:
@@ -354,6 +362,8 @@ def restore_tasks(ids: list[str], tasks_dir: Path, request: dict) -> list[tasks.
 
 def execute(job: Job, models: list[config.Model], settings: runner.Settings) -> int:
     """Take a new or resumed run as far as it can go. Returns the exit code."""
+    if job.meta.get("kind") == "knowledge":
+        return execute_knowledge(job, models, settings)
     tasks_dir = Path(job.meta.get("tasks_dir") or tasks.DEFAULT_TASKS)
     attempts = job.meta.get("attempts", 1)
     try:
@@ -393,6 +403,35 @@ def execute(job: Job, models: list[config.Model], settings: runner.Settings) -> 
         runner.cleanup(job.id)
         job.status("stopped", "Stopped. Resume to finish the attempts that hadn't finished: "
                               f"pr-eval run --resume {job.path}")
+        rebuild_quietly(job)
+        return 130
+    except SystemExit as exc:
+        job.status("failed", str(exc.code))
+        raise
+    except Exception as exc:
+        job.status("failed", f"{type(exc).__name__}: {exc}")
+        raise
+
+
+def execute_knowledge(job: Job, models: list[config.Model], settings: runner.Settings) -> int:
+    """A knowledge-work run: every model answers every task through its API, the judges grade each answer,
+    and the report counts the answers they pass. A resumed run asks again only what has no graded answer."""
+    try:
+        request = job.meta.get("request") or {}
+        sample = knowledge.only(knowledge.load(Path(request.get("knowledge_tasks") or knowledge.DEFAULT_TASKS)),
+                                request.get("task_ids"))  # --task: just those tasks
+        job.meta.update(tasks=[t.id for t in sample.tasks], checked=True)
+        start_running(job, models, settings)
+        knowledge.run(sample, models, job.meta.get("attempts", 1), job.path, settings.judge, settings.concurrency,
+                      on_result=progress_printer(job))
+        path = report.build(job.path)
+        lost = len(knowledge.pending(sample, models, job.meta.get("attempts", 1), job.path))
+        job.status("done", f"Finished. Report: {path}" + (
+            f". {lost} answer(s) weren't scored because a provider or the judges failed, not the models; "
+            f"ask them again with: pr-eval run --resume {job.path}" if lost else ""))
+        return 0
+    except KeyboardInterrupt:
+        job.status("stopped", f"Stopped. Resume to ask the questions that weren't answered: pr-eval run --resume {job.path}")
         rebuild_quietly(job)
         return 130
     except SystemExit as exc:

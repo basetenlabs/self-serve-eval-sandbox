@@ -110,6 +110,12 @@ To try a release before the live page gets it, deploy a copy beside it:
 `.venv/bin/python hosted/deploy.py --name pr-eval-staging` has its own sandbox, volume, sign-in and
 preview; `--name pr-eval-staging --delete --volume` removes it.
 
+The knowledge-work page is a site of its own: `.venv/bin/python hosted/deploy.py --site knowledge` deploys
+it to the sandbox `pr-eval-knowledge` (volume `pr-eval-knowledge-data`), with its own preview address,
+access list, sign-in name and link card (`card-knowledge.png`). Its smoke test is one graded answer to the
+first knowledge task (seconds, a few cents), and it skips the quick sample's task folders.
+`--site knowledge --renew` and `--site knowledge --delete` work on it the same way.
+
 `deploy.py` reads the keys from the macOS Keychain or the environment (the list is at the top of
 the file), creates the image, volume, sandbox and public previews when they don't exist yet, and uploads the
 app as a new release, in a folder of its own (`/data/app/releases/<time>-<commit>`; runs, tasks and data

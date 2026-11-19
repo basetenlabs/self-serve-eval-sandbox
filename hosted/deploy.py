@@ -5,6 +5,8 @@
     .venv/bin/python hosted/deploy.py --seed jobs/x    also copy finished runs' reports and traces to the hosted page
     .venv/bin/python hosted/deploy.py --delete         remove the sandbox (add --volume to drop its data too)
     .venv/bin/python hosted/deploy.py --name pr-eval-staging    a copy beside the live page, to try a release on first
+    .venv/bin/python hosted/deploy.py --site knowledge  the knowledge-work page, a site of its own: sandbox
+                                                       pr-eval-knowledge, its own volume, link, sign-in and admins
     .venv/bin/python hosted/deploy.py --renew          recreate the sandbox when Baseten's 7-day limit is near
 
 Where it runs: Baseten Sandboxes, in the team of the sandbox key below, and so do its trials: the page's
@@ -27,6 +29,11 @@ runs create their sandboxes in the same team, with the same key.
              deploy or renew runs that smoke test first and rolls back on a failure
     Secrets  read on the deploying machine (macOS Keychain or environment) and handed to the page's
              process environment only; never written to the volume, the image or this repository
+
+Sites    the coding page (merged pull requests, the default) and the knowledge-work page (`--site knowledge`:
+             everyday written requests, answered through each model's API) are the same code with PR_EVAL_SITE
+             set, each in a sandbox, volume and access list of its own. The knowledge page's smoke test is one
+             answer to one task with SMOKE_MODEL, graded by the judges: no trial sandboxes.
 
 The deploy manages the sandbox with BASETEN_SANDBOX_API_KEY (else the Keychain item in SANDBOX_KEY): a
 personal key or a team creator service account key, since other Baseten keys can't mint sandbox tokens.
@@ -105,6 +112,8 @@ SMOKE_MODEL = "deepseek-v4.1-flash"
 SMOKE_AGENT_SECONDS = 360
 SMOKE_TIMEOUT = 1800  # seconds for the whole attempt: sandboxes, install, agent, hidden tests, judges
 SMOKE_OWNER = "deploy-smoke"
+SITE = "coding"  # --site: which page this sandbox serves (eval_sandbox/app.py SITES)
+KNOWLEDGE_SANDBOX = "pr-eval-knowledge"  # --site knowledge's sandbox when --name doesn't say
 LABELS = {"app": "pr-eval-host"}
 # The GitHub App's client id is public by design (device flow); it is not a secret.
 GITHUB_CLIENT_ID = os.environ.get("PR_EVAL_GITHUB_CLIENT_ID", "Iv23liQbVPW7Rbr3qQJC")
@@ -356,7 +365,7 @@ def page_env(keys: dict[str, str], origin: str, meter: str, meter_port: int | No
     env = {**keys, **sandboxes,
            "PR_EVAL_PUBLIC_REPOS_ONLY": "1", "PR_EVAL_GITHUB_CLIENT_ID": GITHUB_CLIENT_ID,
            "PR_EVAL_GITHUB_APP": GITHUB_APP, "APP_ORIGIN": origin, **LIMITS, **RETENTION,
-           "PR_EVAL_METER_URL": meter, "HOME": "/data/home", "PYTHONUNBUFFERED": "1"}
+           "PR_EVAL_METER_URL": meter, "HOME": "/data/home", "PYTHONUNBUFFERED": "1", "PR_EVAL_SITE": SITE}
     if meter_port:
         env["PR_EVAL_METER_PORT"] = str(meter_port)
     name, service = GITHUB_TOKEN
@@ -382,7 +391,8 @@ def start(sandbox, origin: str, meter: str, keys: dict[str, str], release: str) 
     stamp = time.strftime("%Y%m%d-%H%M%S")
     env = page_env(keys, origin, meter, METER_PORT)
     sign_in_env = {"PORT": str(PORT), "PR_EVAL_PORT": str(PAGE_PORT), "APP_ORIGIN": origin, "BLAXEL_ENV": "prod",
-                   "AUTH_STATE_DIR": AUTH, "AUTH_ACCESS_FILE": ACCESS, "BL_SANDBOX_API": "http://localhost:8080", "NODE_ENV": "production"}
+                   "AUTH_STATE_DIR": AUTH, "AUTH_ACCESS_FILE": ACCESS, "BL_SANDBOX_API": "http://localhost:8080", "NODE_ENV": "production",
+                   "PR_EVAL_SITE": SITE}  # site.config.mjs names the site on its sign-in page
     name, service = GITHUB_TOKEN
     print(f'Public repositories without a GitHub sign-in: {"on" if name in env else "off (no " + service + ")"}')
     if admins := os.environ.get("PR_EVAL_ADMINS"):  # the first admins, used only when there is no access list yet
@@ -520,6 +530,30 @@ def verdict(meta: dict, result: dict, error: str = "", log: str = "") -> str | N
     return None
 
 
+def knowledge_verdict(meta: dict, result: dict, error: str = "", log: str = "") -> str | None:
+    """Why the knowledge-work smoke answer failed, in plain words, or None when it went end to end: the model
+    answered through its API and the judges graded the answer. Whether they passed it doesn't matter."""
+    status = meta.get("status") or {}
+    if not result:
+        return (f"the run ended ({status.get('phase') or 'no status'}) without an answer: "
+                f"{status.get('detail') or 'see its log'}" + (f"\n{log}" if log else ""))
+    if result.get("outcome") == "invalid":
+        return f"the answer was not scored ({result.get('invalid_reason')})" + (f": {error}" if error else "") + (
+            f": {result['cause']}" if result.get("cause") and not error else "")
+    if not ((result.get("agent") or {}).get("final_message") or "").strip():
+        return "the model's answer was empty"
+    judge = result.get("judge") or {}
+    if judge.get("verdict") not in ("pass", "fail"):
+        return f"the judges didn't answer: {judge.get('error') or json.dumps(judge)[:300]}"
+    return None
+
+
+def smoke_task() -> str:
+    """The knowledge-work task the smoke test answers: the tasks file's first."""
+    from eval_sandbox import knowledge
+    return knowledge.load().tasks[0].id
+
+
 def smoke(sandbox, release: str, keys: dict[str, str], origin: str, meter: str, task: str, label: str) -> None:
     """One real attempt with SMOKE_MODEL on `task`, run from `release` through the meter at `meter`, as a run
     the deploy owns and the page doesn't list. Raises SmokeFailed with the attempt's real cause."""
@@ -532,8 +566,8 @@ def smoke(sandbox, release: str, keys: dict[str, str], origin: str, meter: str, 
     # An owner, so the meter prices its calls; marked, so the page lists it nowhere and leaves it out of its limits.
     run(sandbox, f"mkdir -p {job} && printf %s {shlex.quote(json.dumps({'owner': SMOKE_OWNER, 'smoke': True}))} > {job}/access.json")
     command = (f"/opt/venv/bin/python -m eval_sandbox run --task {task} --models {SMOKE_MODEL} --name {run_id} "
-               f"--agent-timeout {SMOKE_AGENT_SECONDS} "
-               f"--jobs {APP}/jobs >> {job}/log.txt 2>&1")
+               + ("--knowledge " if SITE == "knowledge" else f"--agent-timeout {SMOKE_AGENT_SECONDS} ")
+               + f"--jobs {APP}/jobs >> {job}/log.txt 2>&1")
     name = f"pr-eval-{run_id}"
     began = time.time()
     client().runtime(sandbox, "POST", "/process", body={
@@ -558,15 +592,15 @@ def smoke(sandbox, release: str, keys: dict[str, str], origin: str, meter: str, 
             raise SmokeFailed(f"the attempt took over {SMOKE_TIMEOUT // 60} minutes (run {job} on the volume)")
         time.sleep(10)
     result = remote_json(sandbox, f"{trial}/result.json")
-    why = verdict(remote_json(sandbox, f"{job}/run.json"), result, remote_text(sandbox, f"{trial}/error.log"),
-                  remote_text(sandbox, f"{job}/log.txt"))
+    why = (knowledge_verdict if SITE == "knowledge" else verdict)(
+        remote_json(sandbox, f"{job}/run.json"), result, remote_text(sandbox, f"{trial}/error.log"), remote_text(sandbox, f"{job}/log.txt"))
     spent = sum(float(e.get("usd") or 0) for e in map(json.loads, filter(None, remote_text(
         sandbox, f"{job}/spend.jsonl", limit=10**7).splitlines())))
     took = f"{(time.time() - began) / 60:.1f} min, ${spent:.2f} on models"
     if why:
         raise SmokeFailed(f"{why}\n(run {job} on the volume; {took})")
-    print(f"smoke ok: {result['outcome']}, hidden tests {'passed' if result['tests'].get('passed') else 'failed'}, "
-          f"judges {result['judge']['verdict']}; {took}", flush=True)
+    tests = "" if SITE == "knowledge" else f"hidden tests {'passed' if result['tests'].get('passed') else 'failed'}, "
+    print(f"smoke ok: {result['outcome']}, {tests}judges {result['judge']['verdict']}; {took}", flush=True)
 
 
 def roll_back(sandbox, origin: str, meter: str, keys: dict[str, str], previous: str) -> None:
@@ -669,7 +703,7 @@ def delete(volume: bool) -> None:
 
 
 def main() -> int:
-    global SANDBOX, VOLUME
+    global SANDBOX, VOLUME, SITE
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--seed", type=Path, nargs="*", default=[], help="finished runs to show on the hosted page")
     parser.add_argument("--delete", action="store_true", help="remove the hosted sandbox")
@@ -678,7 +712,13 @@ def main() -> int:
                         f"{RENEW_AFTER_DAYS}+ days old and no run is going (Baseten deletes it at 7); else do nothing")
     parser.add_argument("--name", default=SANDBOX, help="another copy, pr-eval-<something>: its own sandbox, "
                         "volume (<name>-data), sign-in and previews")
+    parser.add_argument("--site", choices=["coding", "knowledge"], default="coding",
+                        help=f"which page: coding (merged pull requests) or knowledge (everyday written requests; "
+                             f"sandbox {KNOWLEDGE_SANDBOX} unless --name says)")
     args = parser.parse_args()
+    SITE = args.site
+    if SITE == "knowledge" and args.name == SANDBOX:
+        args.name = KNOWLEDGE_SANDBOX
     if args.name != SANDBOX:
         if not re.fullmatch(r"pr-eval-[a-z0-9]+(-[a-z0-9]+)*", args.name) or args.name.startswith("pr-eval-host"):
             raise SystemExit("--name is pr-eval-<something>, in lower-case letters, digits and dashes")
@@ -699,8 +739,11 @@ def main() -> int:
     step("Uploading the app as a new release")
     release = new_release(sandbox, release_files())
     print(release)
-    step("Copying the quick sample's tasks")
-    task = copy_quick_tasks(sandbox)
+    if SITE == "knowledge":  # its tasks ship with the release (configs/knowledge_tasks.toml)
+        task = smoke_task()
+    else:
+        step("Copying the quick sample's tasks")
+        task = copy_quick_tasks(sandbox)
     if args.seed:
         step(f"Copying {len(args.seed)} run summaries")
         upload(sandbox, seed_files(args.seed, keys), APP)

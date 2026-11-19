@@ -1,10 +1,12 @@
 """pr-eval: replay merged PRs through Claude Code, closed model vs open model.
 
     pr-eval serve                       the local page: pick a repository and models, start, watch
+    pr-eval serve --site knowledge      the knowledge-work page: everyday written requests instead of PRs
     pr-eval run owner/repo              the same from the terminal: PRs -> check -> models -> report
     pr-eval run <PR link> <PR link>     exactly these pull requests (or owner/repo#123)
     pr-eval run                         the sample tasks instead of a repository
     pr-eval run --quick                 the quick sample: ten PostHog PRs, about 35 minutes
+    pr-eval run --knowledge             the knowledge-work tasks, answered once by each model through its API
 
 (Not `eval`: that is a shell builtin, so a command by that name can never be called.)
 """
@@ -12,12 +14,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import secrets
 import sys
 from datetime import datetime
 from pathlib import Path
 
-from . import app, config, pipeline, report, runner, runtime, tasks
+from . import app, config, knowledge, pipeline, report, runner, runtime, tasks
 
 
 def csv(value: str) -> list[str]:
@@ -42,7 +45,8 @@ def cmd_run(args) -> int:
         # A resumed run keeps its own tasks. --attempts may grow it and --models may add
         # models, so a new model is compared on the same tasks without rerunning the others.
         job = pipeline.Job(args.resume)
-        pipeline.restore_execution(job.meta, runner.Settings())
+        if job.meta.get("kind") != "knowledge":  # a knowledge-work run has no sandboxes to restore
+            pipeline.restore_execution(job.meta, runner.Settings())
         keys, added = pipeline.resumed_models(job.meta, args.models)
         try:
             models, judge = pipeline.preflight(keys, pipeline.resumed_judge(job.meta, args.judge), args.models_config)
@@ -58,9 +62,16 @@ def cmd_run(args) -> int:
                                            judges_checked=args.judges_checked)
         if args.quick and (args.repos or args.task):
             sys.exit("--quick is the quick sample; it doesn't take repositories or --task")
+        if args.knowledge and (args.repos or args.quick):
+            sys.exit("--knowledge runs the knowledge-work tasks; it doesn't take repositories or --quick")
+        if args.knowledge and not judge:
+            sys.exit("--knowledge needs the judges: they are what grades each answer against its checklist")
+        if args.knowledge:
+            knowledge.only(knowledge.load(args.knowledge_tasks), args.task)  # a broken file or id fails here, before the run exists
         request = pipeline.Request(repos=repos, prs=args.pr, pulls=pulls, limit=args.limit, since=args.since, setup=args.setup,
                                    test=args.test, language=args.language, max_lines=args.max_lines, task_ids=args.task,
-                                   quick=args.quick)
+                                   quick=args.quick, knowledge=args.knowledge,
+                                   knowledge_tasks=str(args.knowledge_tasks.resolve()) if args.knowledge else None)
         job = pipeline.new_job(request, models, judge, attempts=args.attempts or 1, name=args.name,
                                jobs_dir=args.jobs, image=args.image, tasks_dir=args.tasks, region=args.region)
     print(f"run {job.id} -> {job.path}")
@@ -73,7 +84,7 @@ def cmd_run(args) -> int:
 
 
 def cmd_serve(args) -> int:
-    app.serve(args.jobs, args.port, open_browser=not args.no_open)
+    app.serve(args.jobs, args.port, open_browser=not args.no_open, site=args.site)
     return 0
 
 
@@ -175,6 +186,9 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--port", type=int, default=8765)
     s.add_argument("--no-open", action="store_true", help="don't open the page in a browser")
     s.add_argument("--jobs", type=Path, default=pipeline.DEFAULT_JOBS)
+    s.add_argument("--site", choices=list(app.SITES), default=os.environ.get("PR_EVAL_SITE") or "coding",
+                   help="which page: coding (merged pull requests, the default) or knowledge (everyday written "
+                        "requests); hosted, PR_EVAL_SITE")
     s.set_defaults(func=cmd_serve)
 
     r = sub.add_parser("run", help="turn merged PRs into tasks, run each model on them, grade, report")
@@ -184,7 +198,13 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--attempts", type=int, help="attempts per task and model (default 1; on --resume, raises the run's count)")
     r.add_argument("--resume", type=Path, help="finish a stopped run in this job directory")
     r.add_argument("--name", help="run id (default: the repository's name and the time)")
-    r.add_argument("--task", action="append", help="run exactly this task folder's id; repeatable")
+    r.add_argument("--task", action="append", help="run exactly this task folder's id (with --knowledge, a task id from "
+                   "the tasks file); repeatable")
+    r.add_argument("--knowledge", action="store_true",
+                   help="knowledge-work tasks instead of pull requests: each model answers each request once through its API, "
+                        "and the judges grade the answer against the task's checklist")
+    r.add_argument("--knowledge-tasks", type=Path, default=knowledge.DEFAULT_TASKS,
+                   help="the knowledge tasks file for --knowledge (default configs/knowledge_tasks.toml)")
     r.add_argument("--judge", default="default", help="'none' to score on tests only, or one judge's model id to grade with it alone")
     # The page passes it: it checked the judges just before, and asking again held up each start by 1.6-3.5 s.
     r.add_argument("--judges-checked", action="store_true", help=argparse.SUPPRESS)

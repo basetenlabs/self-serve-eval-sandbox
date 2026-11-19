@@ -55,6 +55,24 @@ test('a refused account gets the shared access instructions from sign-in 0.4.3',
   assert.match(html, /Ask an Eval Sandbox admin to add you\./)
 })
 
+test('the knowledge-work site signs people in under its own name, line and link card', async () => {
+  const before = process.env.PR_EVAL_SITE
+  process.env.PR_EVAL_SITE = 'knowledge'
+  try {
+    const { default: site, shortName } = await import('./site.config.mjs?knowledge')
+    const brand = loadBrand(site.brand, fileURLToPath(new URL('./', import.meta.url)))
+    assert.equal(shortName, 'Knowledge Work Eval')
+    assert.equal(brand.name, 'Knowledge Work Model Eval')
+    assert.equal(brand.card.type, 'image/png')
+    assert.notDeepEqual(brand.card, loadBrand(config.brand, fileURLToPath(new URL('./', import.meta.url))).card)
+    assert.match(site.brand.askForAccess, /^Ask a Knowledge Work Eval admin/)
+    assert.match(site.brand.tagline, /everyday requests/)
+  } finally {
+    if (before === undefined) delete process.env.PR_EVAL_SITE
+    else process.env.PR_EVAL_SITE = before
+  }
+})
+
 test('a deploy keeps sessions: every release reads the access file deploy.py names, so the session scope stays', async t => {
   // Sessions end when policy.scope changes, and the scope hashes the access file's path. Each release's own
   // ../data/access.json is a different path; AUTH_ACCESS_FILE (deploy.py ACCESS) is the same one every time.

@@ -70,6 +70,18 @@ Stop with Ctrl-C and continue with `pr-eval run --resume jobs/<run>`. On a finis
 | `pr-eval cleanup` | remove sandboxes a killed run on this machine left behind |
 | `pr-eval build-image` | rebuild the trial image on Baseten |
 
+## Knowledge work
+
+The same tool also compares models on everyday written requests: a support reply, a sales follow-up, a meeting recap, a policy question, a contract deadline. `configs/knowledge_tasks.toml` holds ten such tasks for a fictional company, each with the documents it needs and a checklist. Each model answers every request once through its API, with no tools, and the judges check each answer against its checklist and the documents.
+
+```bash
+pr-eval serve --site knowledge                      # its own page: pick models, start, compare
+pr-eval run --knowledge --models claude-opus,glm-5.3,deepseek-v4.1-flash
+pr-eval run --knowledge --knowledge-tasks my_tasks.toml   # your own requests, in the same format
+```
+
+It needs only the model keys and the judges: no sandboxes, trial image or GitHub. Each site lists and starts only its own runs.
+
 ## Where your code goes
 
 - The repository clone stays on your machine, in `data/repos/`, and each pull request's task (its code, merged diff and tests) in `tasks/`. A private repository's clone and tasks are deleted when its last run ends, or, if that run's process died, when `pr-eval serve` or `pr-eval run` next starts. The run's report and results stay; resuming collects the tasks again.

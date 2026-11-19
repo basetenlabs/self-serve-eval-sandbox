@@ -16,6 +16,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import knowledge
 from .causes import sentence
 from .config import redact_known
 from .runner import ANSI
@@ -170,9 +171,12 @@ def build_data(job_dir: Path) -> dict:
     task_meta = {}
     # A private repository's task folders go when its run ends; what the last report said of them stays.
     earlier = {t["id"]: t for t in earlier_tasks(job_dir / "report.json")}
+    written = knowledge_tasks(meta) if meta.get("kind") == "knowledge" else {}
     for task_id in sorted({t["task_id"] for t in trials} | set(meta.get("tasks", []))):
         path = tasks_dir / task_id
-        if (path / "task.toml").is_file():
+        if task_id in written:
+            task_meta[task_id] = written[task_id]
+        elif (path / "task.toml").is_file():
             task = load_task(path)
             info = task.meta["task"]
             task_meta[task_id] = {
@@ -189,7 +193,9 @@ def build_data(job_dir: Path) -> dict:
     per_model = {k: summarize([t for t in trials if t["model"] == k]) for k in model_keys}
 
     slices = []
-    for dimension, key in (("Language", "language"), ("Change size", "size"), ("Repository", "repo")):
+    dimensions = ((("Subject", "category"),) if meta.get("kind") == "knowledge" else
+                  (("Language", "language"), ("Change size", "size"), ("Repository", "repo")))
+    for dimension, key in dimensions:
         groups = defaultdict(list)
         for t in trials:
             groups[task_meta.get(t["task_id"], {}).get(key, "unknown")].append(t)
@@ -205,6 +211,15 @@ def build_data(job_dir: Path) -> dict:
             "timing": summarize_timing(trials, meta.get("created_at")),
             "tasks": list(task_meta.values()), "trials": trials,
             "complete": len(trials) == len(meta.get("tasks", [])) * len(models) * meta.get("attempts", 1)}
+
+
+def knowledge_tasks(meta: dict) -> dict[str, dict]:
+    """A knowledge-work run's tasks as the report shows them: the request, its documents and checklist."""
+    try:
+        sample = knowledge.load(Path((meta.get("request") or {}).get("knowledge_tasks") or knowledge.DEFAULT_TASKS))
+    except SystemExit:  # the file moved or broke since: the last report's copy stands in
+        return {}
+    return {t.id: {**t.as_dict(), "repo": "", "instruction": t.request} for t in sample.tasks}
 
 
 def earlier_tasks(path: Path) -> list[dict]:

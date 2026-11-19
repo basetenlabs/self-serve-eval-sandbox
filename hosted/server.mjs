@@ -16,6 +16,7 @@ import { accessRequests } from './requests.mjs'
 import { baseHeaders, createSiteServer, listen, loadConfig, proxySite, runMain, stopOnSignals } from '@blaxel/sign-in'
 import { renderLogin } from './login-page.mjs'
 import { publicAssets, servePublicAssets } from './public.mjs'
+import { shortName } from './site.config.mjs'
 
 // The page's open source repository, linked under "Continue with Blaxel".
 const SOURCE = 'https://github.com/basetenlabs/self-serve-eval-sandbox'
@@ -72,7 +73,7 @@ runMain(async () => {
   const key = process.env.PR_EVAL_MAIL_API_KEY
   delete process.env.PR_EVAL_MAIL_API_KEY
   const requestAccess = key && config.policy.file
-    ? accessRequests({ file: config.policy.file, origin: config.origin, mailer: resendMailer({ key, from: process.env.PR_EVAL_MAIL_FROM }) })
+    ? accessRequests({ file: config.policy.file, origin: config.origin, name: shortName, mailer: resendMailer({ key, from: process.env.PR_EVAL_MAIL_FROM }) })
     : undefined
   const server = await createSiteServer({ config, app, requestAccess, renderLogin: page => renderLogin({ ...page, source: SOURCE }) })
   server.once('close', () => visitors.close())

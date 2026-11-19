@@ -1,0 +1,343 @@
+# The knowledge-work sample: everyday requests people bring to a chat model at work, each with the
+# documents it needs and a checklist of what a good answer gets right. `pr-eval run --knowledge` has
+# every model answer every task once, through its own API, and the judge panel grades each answer
+# against its checklist and documents. The company, people and numbers are made up.
+#
+# Tasks come in subjects (`category`), two to a subject, listed together: the page shows them grouped that way.
+#
+# To evaluate your own work, copy this file, write tasks in the same shape and pass
+# --knowledge-tasks path/to/tasks.toml. Keep every checklist item something a reader can check
+# from the documents alone: the judges see exactly what the model saw, plus the checklist.
+
+[context]
+company = "Fernwood Supply, a distributor of commercial kitchen equipment (refrigeration, ovens, dishwashers, ice machines) to restaurants in the western US"
+today = "Tuesday, November 17, 2026"
+
+[[tasks]]
+id = "support-warranty-reply"
+title = "Reply to an angry customer about a broken fridge"
+category = "Support"
+request = """
+Draft my reply to Dana. She's upset and wants a refund plus the cost of the food. Follow our policy, but keep her as a customer, and keep it under 250 words.
+"""
+checklist = [
+  "Does not offer a refund: the fridge was delivered October 9, more than 30 days ago, so the warranty's repair or replacement applies instead.",
+  "Declines, politely, to pay for the spoiled food: the policy excludes lost food and revenue (it may suggest her business insurance).",
+  "Any goodwill credit offered is $150 or less.",
+  "Asks for the unit's serial number to open the warranty claim.",
+  "Calm and professional, does not argue about the chargeback threat, and stays under about 250 words.",
+]
+
+[[tasks.documents]]
+name = "Email from Dana Ruiz, owner of Ruiz Taqueria (received this morning)"
+text = """
+Subject: Ventra fridge dead after a month. I want my money back
+
+We bought the Ventra 2-door reach-in (order FS-48213) last month and it stopped cooling yesterday. We threw out about $600 of food. I want a full refund and I want you to cover the food. If I don't hear back today I'm disputing the charge with my bank.
+
+Dana Ruiz
+Ruiz Taqueria
+"""
+
+[[tasks.documents]]
+name = "Order FS-48213"
+text = """
+Customer: Ruiz Taqueria (Dana Ruiz)
+Item: Ventra VR-2D 2-door reach-in refrigerator, qty 1, $3,240.00
+Ordered: October 6, 2026
+Delivered: October 9, 2026
+Payment: card, paid in full
+"""
+
+[[tasks.documents]]
+name = "Returns and warranty policy (support handbook, section 4)"
+text = """
+4.1 Returns. Unused items in their original packaging can be returned within 30 days of delivery for a refund, less a 15% restocking fee.
+
+4.2 Defective items within 30 days of delivery. We replace the unit or refund it in full, the customer's choice, with no restocking fee.
+
+4.3 Defective items after 30 days. Every unit carries a 1-year parts and labor warranty from the delivery date. We repair the unit on site or, if a repair isn't possible, replace it. Refunds are not offered under the warranty.
+
+4.4 Starting a warranty claim. We need the unit's serial number (on the plate inside the door) before we can dispatch a technician.
+
+4.5 Losses we don't cover. Fernwood is not liable for spoiled product, lost revenue or other consequential losses. Point customers to their business insurance.
+
+4.6 Goodwill. For a refrigeration failure, an agent may offer up to $150 in store credit as goodwill. Anything above that needs a manager.
+"""
+
+[[tasks]]
+id = "ticket-triage"
+title = "Prioritize the support queue by SLA"
+category = "Support"
+request = """
+It's 2:00 PM. Put these open tickets in the order we should work them, with each one's priority and response deadline, and flag anything that's already late.
+"""
+checklist = [
+  "Puts T-903 (walk-in freezer warming) first and flags it as already late: P1, due at 1:30 PM.",
+  "Treats T-902 as P1 because Harbor Grill Group is an Enterprise customer (due 2:40 PM), ahead of T-905 (P1, due 2:55 PM).",
+  "Gives T-901 as P2 due 5:15 PM, and T-904 and T-906 as P3 due tomorrow (by 11:00 AM and 10:30 AM).",
+  "Flags no ticket other than T-903 as late.",
+]
+
+[[tasks.documents]]
+name = "Support SLA"
+text = """
+P1: equipment down that puts food safety at risk (refrigerators, freezers, walk-ins). First response within 1 hour.
+P2: other equipment down (ovens, dishwashers, ice machines, fryers). First response within 4 hours.
+P3: billing, orders and how-to questions. First response within 1 business day.
+Enterprise customers: their P2 tickets are handled as P1.
+Business hours are 8:00 AM to 6:00 PM, Monday to Friday.
+"""
+
+[[tasks.documents]]
+name = "Open tickets (Tuesday November 17)"
+text = """
+T-901  opened 1:15 PM   Cafe Lumen (Standard)            Dishwasher leaking, can't run it.
+T-902  opened 1:40 PM   Harbor Grill Group (Enterprise)  Ice machine stopped making ice.
+T-903  opened 12:30 PM  Pho 88 (Standard)                Walk-in freezer reading 25F and rising.
+T-904  opened 11:00 AM  Bean Theory (Standard)           We were charged twice on invoice 7731.
+T-905  opened 1:55 PM   Marisol Kitchen (Standard)       Reach-in fridge reading 48F.
+T-906  opened 10:30 AM  Green Fork (Standard)            How do I descale the combi oven?
+"""
+
+[[tasks]]
+id = "sales-follow-up"
+title = "Write a follow-up email to a prospect"
+category = "Sales"
+request = """
+Write my first follow-up email to Sam from the trade show. Lead with the problem Sam told us about, keep it under 150 words, and end with one clear next step.
+"""
+checklist = [
+  "Opens with Sam's own problem: managers filling in temperature logs by hand (the September citation may come with it).",
+  "Connects ColdTrack's automatic temperature logging for inspections to that problem.",
+  "Does not mention pricing (the CRM note says not to) and invents no customers, numbers or features beyond the documents.",
+  "Short (under about 150 words) with one clear next step, such as a call or the 30-day trial.",
+]
+
+[[tasks.documents]]
+name = "CRM note: Sam Okafor, Director of Operations, Bayside Bistro Group"
+text = """
+Met at the Western Foodservice Expo, Nov 12. Bayside runs 4 restaurants.
+Biggest headache: health inspection paperwork. Managers fill in walk-in temperature logs by hand twice a day, and one location was cited in September for missing logs.
+Uses another vendor for POS; not looking to change that.
+Prefers short emails. Asked for a proposal later, so don't put pricing in the first email.
+"""
+
+[[tasks.documents]]
+name = "Product sheet: Fernwood ColdTrack"
+text = """
+ColdTrack puts wireless temperature sensors in walk-in coolers, freezers and reach-ins.
+- Logs every unit's temperature every 5 minutes and keeps inspection-ready reports (HACCP format) you can print or email.
+- Texts the manager on duty within 2 minutes if a unit goes above its set temperature.
+- Sensors stick on in minutes; no electrician, no wiring.
+- $29 per sensor per month, no install fee. 30-day free trial.
+"""
+
+[[tasks]]
+id = "regional-sales"
+title = "Answer a question from a sales table"
+category = "Sales"
+request = """
+Which region grew fastest from Q2 to Q3, by percent? And what was total revenue in Q3 compared with Q2?
+"""
+checklist = [
+  "Names the Southwest as the fastest-growing region, about 18.5% (from $372K to $441K).",
+  "Gives total revenue as $1,487K in Q3 against $1,342K in Q2.",
+  "Gives the total's growth as about 10.8% (or $145K), and uses Q2 and Q3, not Q1.",
+]
+
+[[tasks.documents]]
+name = "Revenue by region, 2026, in thousands of dollars"
+text = """
+region,Q1,Q2,Q3
+Northwest,410,455,498
+Southwest,380,372,441
+Mountain,190,214,236
+Gulf Coast,265,301,312
+"""
+
+[[tasks]]
+id = "meeting-recap"
+title = "Turn messy meeting notes into a recap"
+category = "Summaries"
+request = """
+Turn these notes into a short recap I can paste into Slack, under 200 words: decisions first, then action items with owner and due date, then anything still open.
+"""
+checklist = [
+  "Says the Reno warehouse move date changed from December 1 to December 8.",
+  "Action items with the right owners and dates: Marcus gets 3 staff forklift-certified by December 4; Lena emails the 12 affected customers by Friday, November 20; Priya books the truck for December 8 by November 24; Tom signs the $18,400 moving quote by Wednesday, November 18.",
+  "Lists the lease question as still open with no owner, without inventing one.",
+  "Does not present Sunday shifts as a decision or an action item: the idea was turned down.",
+  "Short and paste-ready (headings or bullets, under about 200 words).",
+]
+
+[[tasks.documents]]
+name = "Notes from the ops sync, Monday November 16 (Priya, Marcus, Lena, Tom)"
+text = """
+- reno move. priya: dec 1 isn't going to work, only 1 of our reno people is forklift certified and the new building has no dock crew. marcus thinks he can get 3 more certified, class is dec 3-4. so earliest is dec 8. everyone ok with dec 8 -> new date is dec 8
+- marcus will get the 3 certified by dec 4
+- lena: 12 customers have deliveries scheduled dec 1-7 out of reno. she'll email all 12 by friday about the delay
+- tom: movers quote came in at 18,400. he said anything under 20k is fine, he'll sign it by wednesday
+- priya books the truck for the 8th, by next tuesday (24th)
+- marcus floated running sunday shifts to catch up after the move. tom said no, overtime budget is gone. dropped
+- lena asked whether the lease lets us start moving in before dec 1. nobody knew. someone should check with legal? didn't land on anyone
+"""
+
+[[tasks]]
+id = "incident-summary"
+title = "Summarize an outage for executives"
+category = "Summaries"
+request = """
+Write a five-sentence summary of last week's ordering outage for the exec team.
+"""
+checklist = [
+  "Gets the impact window right: about 53 minutes, from the 9:12 AM deploy to the 10:05 AM rollback (about an hour is acceptable).",
+  "Gives the impact: 214 failed orders, 51 of them not recovered, about $38,900 at risk.",
+  "Gives the cause and fix: a pricing service release whose tax table was missing Nevada and Arizona, fixed by rolling back.",
+  "Names both follow-ups: the config check in the deploy pipeline (Ana, December 1) and the alert threshold lowered from 30% to 10%.",
+  "Five sentences, plain language, blames no individual.",
+]
+
+[[tasks.documents]]
+name = "Incident log: online ordering checkout failures, Friday November 13 (times PT)"
+text = """
+09:12  Pricing service v4.2 deployed (new tax table config).
+09:20  First customer call: checkout fails with "unable to calculate tax".
+09:34  On-call paged: checkout error rate 38% (alert threshold 30%).
+09:51  Cause found: the v4.2 tax table has no entries for Nevada or Arizona, so every order shipping to NV or AZ fails at checkout.
+10:05  Rolled back to v4.1. Error rate back to normal.
+10:20  Monitoring confirms resolved.
+
+Impact: 214 orders failed. 163 of those customers retried and ordered successfully later. 51 orders were not recovered; sales is contacting those customers. Estimated revenue at risk from unrecovered orders: $38,900.
+
+Follow-ups:
+- Add a config check to the deploy pipeline that fails any tax table missing a state we ship to. Owner: Ana. Due December 1.
+- Error-rate alert threshold lowered from 30% to 10%. Done.
+"""
+
+[[tasks]]
+id = "expense-report-check"
+title = "Check an expense report against policy"
+category = "Policy"
+request = """
+Check Jordan's expense report against our travel policy. Which lines need changes, and how much should we reimburse in total?
+"""
+checklist = [
+  "Flags the hotel: $249 a night is over the $220 cap for Chicago (not a high-cost city), so $58 over for the two nights and $440 reimbursable.",
+  "Flags the $36 of wine on the November 10 client dinner as not reimbursable; the food, $112 for two people, is within the $60-per-person dinner cap.",
+  "Does not flag compliant lines, such as the $22 lunch without a receipt (receipts are required only over $25).",
+  "Gives a reimbursable total of $1,105 out of $1,199 submitted.",
+]
+
+[[tasks.documents]]
+name = "Travel and expense policy (excerpt)"
+text = """
+Meals while traveling, per person: breakfast up to $20, lunch up to $25, dinner up to $60. Meals with customers follow the same per-person caps; list who attended.
+Alcohol is never reimbursable.
+Hotels: up to $220 a night, or up to $300 a night in high-cost cities (San Francisco, New York, Boston, Seattle).
+Airfare: economy class only.
+Ground transport: rideshare and taxis are reimbursable.
+Receipts: required for any single expense over $25.
+"""
+
+[[tasks.documents]]
+name = "Expense report: Jordan Lee, customer visits in Chicago, November 9-11"
+text = """
+| # | Date   | Item                                                    | Amount  | Receipt |
+|---|--------|---------------------------------------------------------|---------|---------|
+| 1 | Nov 9  | Round-trip flight, economy                              | $412.00 | yes     |
+| 2 | Nov 9  | Hotel, 2 nights at $249.00                              | $498.00 | yes     |
+| 3 | Nov 9  | Dinner (Jordan)                                         | $54.00  | yes     |
+| 4 | Nov 10 | Lunch (Jordan)                                          | $22.00  | no      |
+| 5 | Nov 10 | Dinner with customer (Jordan + 1 guest): food $112, wine $36 | $148.00 | yes |
+| 6 | Nov 11 | Breakfast (Jordan)                                      | $18.00  | no      |
+| 7 | Nov 11 | Rideshare to the airport                                | $47.00  | yes     |
+|   |        | Total submitted                                         | $1,199.00 |       |
+"""
+
+[[tasks]]
+id = "pto-question"
+title = "Answer an employee's time-off question"
+category = "Policy"
+request = """
+Maria asked me this in Slack. Can you work out the answer from the policy so I can reply?
+
+"Hey! I want to take Dec 21 through Jan 1 off. How many PTO days will that use, how many days will I have left to carry into next year, and will I lose any? Anything I need to do first?"
+"""
+checklist = [
+  "Counts 8 PTO days for December 21 through January 1 (weekends and the December 25 and January 1 holidays don't count).",
+  "Adds the December 1 accrual at the year-4 rate of 1.67 days, since Maria passed 3 years of service on March 1, 2026: about 10.67 days before the trip and about 2.67 after it.",
+  "Says about 2.67 days carry into 2027 and none are lost, since that is under the 5-day carryover cap.",
+  "Says more than 5 consecutive PTO days need manager approval 3 weeks ahead, so she should ask by about November 30.",
+]
+
+[[tasks.documents]]
+name = "PTO policy (employee handbook, section 7)"
+text = """
+7.1 Accrual. Full-time employees accrue PTO on the 1st of each month: 1.25 days a month during their first 3 years of service, and 1.67 days a month from the start of year 4.
+7.2 Carryover. Up to 5 unused days carry into the next calendar year. Anything above 5 is forfeited on December 31.
+7.3 Holidays. Company holidays are not PTO days. 2026-27 holidays include Thursday November 26, Friday November 27, Friday December 25 and Friday January 1.
+7.4 Long requests. Requests for more than 5 consecutive PTO days need manager approval at least 3 weeks before the first day off.
+"""
+
+[[tasks.documents]]
+name = "HR record: Maria Chen"
+text = """
+Full-time since March 1, 2023.
+PTO balance as of November 17, 2026: 9.00 days (includes the November 1 accrual). No other PTO booked.
+"""
+
+[[tasks]]
+id = "contract-renewal"
+title = "Find the cancellation deadline in a vendor contract"
+category = "Legal"
+request = """
+We might switch fleet routing vendors next year. What's the last day we can cancel RouteWise without getting locked in for another year, how exactly do we send notice, and what would it cost to leave in the middle of a term instead?
+"""
+checklist = [
+  "Says the initial term ends March 31, 2027 and then renews automatically for 12 months at a time.",
+  "Gives the notice deadline as about January 30, 2027 (60 days before the term ends; January 29 to 31 is acceptable). A February date or later fails.",
+  "Says notice must be written and sent both by email to legal@routewise.example and by certified mail to the Portland address.",
+  "Says leaving mid-term costs 50% of the fees remaining in the current term.",
+]
+
+[[tasks.documents]]
+name = "RouteWise subscription agreement with Fernwood Supply (excerpt)"
+text = """
+2.1 Term. This Agreement begins on April 1, 2025 (the "Effective Date") and continues for an initial term of twenty-four (24) months.
+
+2.2 Renewal. Upon expiry of the initial term, this Agreement renews automatically for successive renewal terms of twelve (12) months each, unless either party delivers written notice of non-renewal to the other no later than sixty (60) days before the end of the then-current term.
+
+2.3 Fees on renewal. RouteWise may increase the annual fee by up to seven percent (7%) for any renewal term. The annual fee for the initial term is $38,400.
+
+2.4 Termination for convenience. Customer may terminate this Agreement during any term on thirty (30) days' written notice, provided that Customer pays an early termination fee equal to fifty percent (50%) of the fees remaining for the then-current term.
+
+9.3 Notices. Notices under this Agreement must be in writing and are effective only when sent both (a) by email to legal@routewise.example and (b) by certified mail to RouteWise Inc., Attn: Legal, 1200 NW Marshall St, Portland, OR 97209.
+"""
+
+[[tasks]]
+id = "plain-language-terms"
+title = "Rewrite legal terms in plain language"
+category = "Legal"
+request = """
+Rewrite this clause for our website FAQ so a busy restaurant owner gets it on first read. Keep every obligation in it.
+"""
+checklist = [
+  "Says delivery is to the curb, and inside delivery, liftgate service and packaging removal cost extra and must be bought when ordering.",
+  "Says to inspect the delivery and write any visible damage on the driver's receipt, or that damage can't be claimed later.",
+  "Says hidden damage must be reported in writing within 5 business days, with photos of the product and its packaging.",
+  "Says Fernwood decides whether to repair, replace or credit a damaged item.",
+  "Short sentences with no legal terms such as 'deemed' or 'accessorial', and promises nothing the clause doesn't.",
+]
+
+[[tasks.documents]]
+name = "Terms of sale, section 6: Delivery and damage"
+text = """
+6.1 Delivery of Products shall be deemed complete upon tender at the curbside of the delivery address. Inside delivery, liftgate service and removal of packaging materials are not included unless expressly purchased as Accessorial Services at the time of order.
+
+6.2 Customer shall inspect all Products at the time of delivery and note any visible damage on the carrier's delivery receipt. Claims for visible damage not so noted shall be deemed waived.
+
+6.3 Claims for concealed damage must be submitted in writing within five (5) business days of delivery, accompanied by photographs of the Product and its packaging.
+
+6.4 Fernwood may, at its sole option, repair, replace or credit Customer for damaged Products.
+"""
