@@ -2,6 +2,7 @@ import type * as React from "react";
 import { Column, DeltaChip } from "@/components/brand";
 import { Chevron } from "@/components/brand/icons";
 import { dur, pct, plural, usd } from "@/lib/format";
+import { say } from "@/lib/kind";
 import { isOpen, type Swatch } from "@/lib/models";
 import { Count, Scramble } from "@/lib/motion";
 import { type Lead, type Paired, solvedBy, type Takeaway, wilson } from "@/lib/stats";
@@ -23,10 +24,11 @@ type Side = { m: Model; fill: string; ink: string };
  * The chip names the better of the best open model and the closed one, who serves it and by how much
  * ("Baseten's DeepSeek V4.1 Flash is 71% cheaper"); the line under it says what the chip leaves out.
  */
-export function HeadToHead({ t, S, ranked, colors, trials, judged, attempts, onOpen, sample }: {
+export function HeadToHead({ t, S, ranked, colors, trials, judged, attempts, onOpen, sample, knowledge = false }: {
   t: Takeaway; S: Record<string, Summary>; ranked: Model[]; colors: Record<string, Swatch>; trials: Trial[];
-  judged: boolean; attempts: number; onOpen?: (taskId: string) => void; sample?: string | null;
+  judged: boolean; attempts: number; onOpen?: (taskId: string) => void; sample?: string | null; knowledge?: boolean;
 }) {
+  const unit = knowledge ? "answer" : "attempt";
   const grid = !!t.pairs?.n;
   const scored = ranked.filter((m) => S[m.key]?.valid);
   if (scored.length < 2) return null;
@@ -35,9 +37,9 @@ export function HeadToHead({ t, S, ranked, colors, trials, judged, attempts, onO
   const many = sides.length > 2;
   const fills = (open: boolean) => [...new Set(sides.filter((s) => isOpen(s.m) === open).map((s) => s.fill))];
   const metrics: Metric[] = [
-    ...(grid ? [] : [{ key: "pass_at_1", name: "Solve rate", units: "% of attempts · higher is better", format: (x: number | null) => pct(x), delta: t.solve, max: 1 } as Metric]),
+    ...(grid ? [] : [{ key: "pass_at_1", name: "Solve rate", units: `% of ${unit}s · higher is better`, format: (x: number | null) => pct(x), delta: t.solve, max: 1 } as Metric]),
     { key: "cost_per_solved", name: "Cost per solved task", units: "USD · lower is better", format: usd, delta: t.cost },
-    { key: "median_seconds", name: "Time per task", units: "Median per attempt · lower is better", format: dur, delta: t.time },
+    { key: "median_seconds", name: "Time per task", units: `Median per ${unit} · lower is better`, format: dur, delta: t.time },
   ];
   return (
     <Column
@@ -54,7 +56,7 @@ export function HeadToHead({ t, S, ranked, colors, trials, judged, attempts, onO
       }
     >
       <div>
-        {grid && <Solved p={t.pairs!} sides={sides} by={solvedBy(trials)} S={S} judged={judged} attempts={attempts} onOpen={onOpen} sample={sample} />}
+        {grid && <Solved p={t.pairs!} sides={sides} by={solvedBy(trials)} S={S} judged={judged} attempts={attempts} onOpen={onOpen} sample={sample} knowledge={knowledge} />}
         {metrics.map((metric) => {
           const values = sides.map((s) => S[s.m.key]?.[metric.key] ?? null);
           const max = metric.max ?? (Math.max(...values.map((v) => v ?? 0)) || 1);
@@ -110,13 +112,16 @@ const CARDS: Record<number, string> = { 1: "grid-cols-1", 2: "grid-cols-2", 3: "
 
 /** What each model solved on the headline's PRs, big, with its cost per solved task. The solve rate,
  *  its 95% range and each PR's result stay in a details row under it. */
-function Solved({ p, sides: shown, by, S, judged, attempts, onOpen, sample }: {
+function Solved({ p, sides: shown, by, S, judged, attempts, onOpen, sample, knowledge }: {
   p: Paired; sides: Side[]; by: Map<string, Map<string, boolean>>; S: Record<string, Summary>; judged: boolean; attempts: number;
-  onOpen?: (taskId: string) => void; sample?: string | null;
+  onOpen?: (taskId: string) => void; sample?: string | null; knowledge: boolean;
 }) {
+  const k = (text: string) => say(text, knowledge);
   // How to read the rates, said only once someone opens them.
   const notes: [string, string][] = [
-    ["Single pass", "Read these rates as a floor. Each attempt is one pass with no second try and no human review, and the agent never sees the PR's tests or reaches GitHub or package registries. In real work a developer reviews the change, runs the tests and sends the agent back for another pass."],
+    ["Single pass", knowledge
+      ? "Read these rates as a floor. Each answer is one reply, with no second try, no questions back and no tools. In real work someone reads the draft and asks for changes."
+      : "Read these rates as a floor. Each attempt is one pass with no second try and no human review, and the agent never sees the PR's tests or reaches GitHub or package registries. In real work a developer reviews the change, runs the tests and sends the agent back for another pass."],
     ...(sample ? [["Small sample", sample] as [string, string]] : []),
   ];
   // Solved by both of the headline's models first, then by one, so the list reads like the figures above it.
@@ -134,10 +139,12 @@ function Solved({ p, sides: shown, by, S, judged, attempts, onOpen, sample }: {
     <div className={cn(ROW, "items-start")}>
       <div>
         <h3 className="text-[20px] leading-7 font-normal">Solved</h3>
-        <div className="label-mono mt-0.5 text-muted-foreground">The same {plural(p.n, "PR")} · higher is better</div>
+        <div className="label-mono mt-0.5 text-muted-foreground">The same {plural(p.n, knowledge ? "task" : "PR")} · higher is better</div>
         <p className="mt-3 max-w-[34ch] text-[14px] leading-5 text-muted-foreground">
-          Solved = the PR's own hidden tests pass{judged ? " and the judges agree" : ""}. The model never sees the tests or the merged diff.
-          {attempts > 1 ? " A PR counts as solved when at least half its attempts were." : ""}
+          {knowledge
+            ? "Solved = the judges found every point on the task's checklist met, and nothing wrong or made up. The model sees only the request and its documents."
+            : <>Solved = the PR's own hidden tests pass{judged ? " and the judges agree" : ""}. The model never sees the tests or the merged diff.</>}
+          {attempts > 1 ? k(" A PR counts as solved when at least half its attempts were.") : ""}
         </p>
       </div>
       <div className="grid gap-4">
@@ -155,7 +162,7 @@ function Solved({ p, sides: shown, by, S, judged, attempts, onOpen, sample }: {
                 </span>
               </div>
               {s.scored.size < tasks.length && (
-                <div className="label-xs mt-3 text-muted-foreground">{tasks.length - s.scored.size} of these PRs not scored</div>
+                <div className="label-xs mt-3 text-muted-foreground">{tasks.length - s.scored.size} of these {knowledge ? "tasks" : "PRs"} not scored</div>
               )}
             </div>
           ))}
@@ -164,7 +171,7 @@ function Solved({ p, sides: shown, by, S, judged, attempts, onOpen, sample }: {
         </div>
         <details className="ev-details">
           <summary>
-            <Chevron />Solve rate, 95% range and each PR
+            <Chevron />Solve rate, 95% range and each {knowledge ? "task" : "PR"}
           </summary>
           <div className="mt-3 grid gap-3">
             <div className="grid gap-px bg-lightGrey2">
@@ -182,7 +189,7 @@ function Solved({ p, sides: shown, by, S, judged, attempts, onOpen, sample }: {
                 return (
                   <span key={s.m.key} className="inline-flex items-center gap-2">
                     <span aria-hidden className="size-2" style={{ background: s.fill }} />
-                    {s.m.label} <b className="num font-medium text-foreground">{pct(r?.pass_at_1)}</b> per attempt
+                    {s.m.label} <b className="num font-medium text-foreground">{pct(r?.pass_at_1)}</b> per {knowledge ? "answer" : "attempt"}
                     {ci && <span className="num">(95% range {pct(ci[0])}–{pct(ci[1])})</span>}
                   </span>
                 );
@@ -222,13 +229,13 @@ function Solved({ p, sides: shown, by, S, judged, attempts, onOpen, sample }: {
 function PullRow({ task, onOpen, children }: { task: Task; onOpen?: (taskId: string) => void; children: React.ReactNode }) {
   const body = (
     <>
-      <span className="w-36 shrink-0 truncate font-mono text-[12px] text-muted-foreground">{task.repo.split("/").pop()}#{task.pr}</span>
+      <span className="w-36 shrink-0 truncate font-mono text-[12px] text-muted-foreground">{task.repo ? `${task.repo.split("/").pop()}#${task.pr}` : task.category}</span>
       <span className="min-w-0 flex-1 truncate text-[14px] text-foreground group-hover/pr:underline">{task.title || `#${task.pr}`}</span>
       {children}
     </>
   );
   const cls = "group/pr flex w-full min-w-0 items-center gap-3 px-1.5 py-1.5 text-left hover:bg-muted focus-visible:outline-offset-0";
-  const title = `${task.repo}#${task.pr}: ${task.title}`;
+  const title = task.repo ? `${task.repo}#${task.pr}: ${task.title}` : task.title;
   if (onOpen) return <button type="button" onClick={() => onOpen(task.id)} className={cls} title={title}>{body}</button>;
   return task.url
     ? <a href={task.url} target="_blank" rel="noopener" className={cls} title={title}>{body}</a>

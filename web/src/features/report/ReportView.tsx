@@ -1,6 +1,7 @@
 import * as React from "react";
 import { Empty, Eyebrow } from "@/components/brand";
 import { day, plural } from "@/lib/format";
+import { isKnowledge } from "@/lib/kind";
 import { ordered, palette } from "@/lib/models";
 import { rank, takeaway } from "@/lib/stats";
 import type { Report } from "@/lib/types";
@@ -25,6 +26,11 @@ export function reportFacts(report: Report): string[] {
   const repos = new Set(tasks.map((t) => t.repo)).size;
   const last = trials.map((t) => t.finished_at).filter(Boolean).sort().pop();
   const dates = last && day(last) !== day(run.created_at) ? `${day(run.created_at)} to ${day(last)}` : day(run.created_at);
+  if (isKnowledge(run)) {
+    const kinds = new Set(tasks.map((t) => t.category).filter(Boolean)).size;
+    return ["Knowledge work", plural(tasks.length, "task"), plural(kinds, "subject"),
+      run.attempts > 1 ? `${run.attempts} answers per task` : "One answer per task", dates];
+  }
   return [`Claude Code ${run.harness_version ?? ""}`.trim(), `${plural(tasks.length, "merged PR")} from ${plural(repos, "repo")}`,
     `${plural(run.attempts, "attempt")} per task`, dates];
 }
@@ -32,11 +38,15 @@ export function reportFacts(report: Report): string[] {
 /** The standalone report's header: facts, then the one-sentence answer. */
 export function ReportHeader({ report }: { report: Report }) {
   const { t } = useReportModel(report);
+  const knowledge = isKnowledge(report.run);
   return (
     <header>
       <Eyebrow parts={reportFacts(report)} />
-      <h1 className="ev-title mt-6 max-w-[24ch] text-balance">{t.verdict?.head ?? t.sentence}</h1>
-      {t.verdict?.cost && <p className="mt-4 max-w-[46ch] text-[24px] leading-[1.3] tracking-[-0.01em] text-balance text-body">{t.verdict.cost}</p>}
+      {/* Knowledge work leads with the measured difference; coding work with who solved what, then the cost. */}
+      <h1 className="ev-title mt-6 max-w-[24ch] text-balance">{knowledge ? t.headline : t.verdict?.head ?? t.sentence}</h1>
+      {(knowledge ? t.subline : t.verdict?.cost) && (
+        <p className="mt-4 max-w-[46ch] text-[24px] leading-[1.3] tracking-[-0.01em] text-balance text-body">{knowledge ? t.subline : t.verdict?.cost}</p>
+      )}
     </header>
   );
 }
@@ -53,11 +63,12 @@ export function Banners({ report, sample = true }: { report: Report; sample?: bo
   const { run, tasks, trials } = report;
   const expected = (run.tasks ?? []).length * report.models.length * (run.attempts || 1);
   const items: [string, string][] = [];
+  const unit = isKnowledge(run) ? "answers" : "attempts";
   const stopped = !report.complete && ["failed", "stopped"].includes(run.status?.phase ?? "") ? run.status?.detail : null;
   if (stopped) {
-    items.push(["Stopped", `${trials.length} of ${expected || "?"} attempts had finished. ${stopped}`]);
+    items.push(["Stopped", `${trials.length} of ${expected || "?"} ${unit} had finished. ${stopped}`]);
   } else if (!report.complete) {
-    items.push(["In progress", `${trials.length} of ${expected || "?"} attempts had finished at ${new Date(report.generated_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}. Results update as attempts finish.`]);
+    items.push(["In progress", `${trials.length} of ${expected || "?"} ${unit} had finished at ${new Date(report.generated_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}. Results update as ${unit} finish.`]);
   }
   if (run.note) items.push(["Note", run.note]);
   if (!run.judge) items.push(["Tests only", "No AI judge on this run: solved means the PR's hidden tests passed."]);
@@ -81,10 +92,11 @@ export function Banners({ report, sample = true }: { report: Report; sample?: bo
 export function Results({ report, onOpen }: { report: Report; onOpen?: (taskId: string) => void }) {
   const { S, colors, ranked, t } = useReportModel(report);
   // Nothing to compare until an attempt finishes, e.g. a run where no PR passed the check.
+  const knowledge = isKnowledge(report.run);
   if (!report.trials.length) {
     return report.complete
-      ? <Empty title="No attempts ran">No model attempted a task in this run, so there's nothing to compare.</Empty>
-      : <Empty title="No results yet">Results appear here as attempts finish.</Empty>;
+      ? <Empty title={knowledge ? "No answers came in" : "No attempts ran"}>No model {knowledge ? "answered" : "attempted"} a task in this run, so there's nothing to compare.</Empty>
+      : <Empty title="No results yet">Results appear here as {knowledge ? "answers" : "attempts"} finish.</Empty>;
   }
   // With a head-to-head, the small-sample note sits in its details, next to the solve rates it qualifies.
   const inDetails = !!t.pairs?.n;
@@ -92,7 +104,7 @@ export function Results({ report, onOpen }: { report: Report; onOpen?: (taskId: 
     <div className="grid gap-14">
       <Banners report={report} sample={!inDetails} />
       <HeadToHead t={t} S={S} ranked={ranked} colors={colors} trials={report.trials} judged={!!report.run.judge} attempts={report.run.attempts} onOpen={onOpen}
-        sample={inDetails ? smallSample(report.tasks.length, false) : null} />
+        sample={inDetails ? smallSample(report.tasks.length, false) : null} knowledge={knowledge} />
       <Leaderboard report={report} ranked={ranked} colors={colors} />
       <Scatter models={ranked} S={S} colors={colors} />
     </div>

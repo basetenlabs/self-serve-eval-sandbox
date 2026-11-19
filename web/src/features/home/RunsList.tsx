@@ -75,7 +75,7 @@ function Title({ run, link = true }: { run: Run; link?: boolean }) {
         ? <a href={href({ page: "run", id: run.id })} onClick={(e) => e.preventDefault()} className="flex items-center gap-2 text-[16px] font-medium">{name}</a>
         : <span className="flex items-center gap-2 text-[16px] font-medium">{name}</span>}
       <span className="label-xs text-muted-foreground">
-        {[run.tasks ? plural(run.tasks, "PR") : null, run.models.length > 2 ? `${run.models.length} models` : null,
+        {[run.tasks ? plural(run.tasks, run.kind === "knowledge" ? "task" : "PR") : null, run.models.length > 2 ? `${run.models.length} models` : null,
           run.judged === false ? "Tests only" : null, run.owner !== undefined ? `By ${run.owner ?? "no one recorded"}` : null]
           .filter(Boolean).join(" · ")}
       </span>
@@ -97,7 +97,7 @@ function Results({ run }: { run: Run }) {
     if (isActive(run.phase) && p.total) {
       return (
         <span className="grid gap-2 text-[14px]">
-          <span className="num">{p.done} of {p.total} attempts finished</span>
+          <span className="num">{p.done} of {p.total} {run.kind === "knowledge" ? "answers" : "attempts"} finished</span>
           <span className="ev-meter" aria-hidden>
             <i style={{ width: `${(100 * p.done) / p.total}%` }} />
           </span>

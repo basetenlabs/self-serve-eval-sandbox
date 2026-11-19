@@ -16,10 +16,13 @@ import { isOpen } from "@/lib/models";
 import type { Again, AppState, CatalogModel, Favorite, PullList, RepoInfo } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { GitHubAccount, GitHubMark } from "./GitHubAccount";
+import { KnowledgeTasks, sampleShape } from "./KnowledgeTasks";
 import { type OnFavorite, PastedPulls, PullChooser, SavedPulls } from "./PullPicker";
 import { Readiness } from "./Readiness";
 
-type Source = "quick" | "repo";
+type Source = "quick" | "repo" | "knowledge";
+/** What a run tests: a codebase's merged pull requests (the coding site), or everyday written requests (the knowledge-work site). */
+export type Kind = "coding" | "knowledge";
 type Visibility = "public" | "private";
 type Pick = "latest" | "choose";
 const COMMANDS = "pr-eval-again-commands"; // a run's install and test commands, handed to the next form once
@@ -27,12 +30,15 @@ type Commands = { setup: string; test: string };
 const LIMITS = [5, 10, 20, 40];
 const MODELS_KEY = "pr-eval-models-3"; // a new name when the default models change, so everyone starts on them once
 const QUICK_MINUTES = 35; // every quick-sample attempt starts at once; the slowest attempt sets the end
+const KNOWLEDGE_AT_ONCE = 12; // answers asked at once in a knowledge-work run (app.py KNOWLEDGE_CONCURRENCY)
 const MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 
 /** Start a run: which pull requests, which models, then a plan with cost and time before Start. */
-export function NewRun({ state, go, hurry }: { state: AppState; go: (r: Route) => void; hurry: () => void }) {
+export function NewRun({ state, go, hurry, kind }: { state: AppState; go: (r: Route) => void; hurry: () => void; kind: Kind }) {
   const [stored, setSource] = useStored<string>("pr-eval-source", "quick");
-  const source: Source = stored === "repo" || stored === "suite" ? "repo" : "quick"; // "suite" was a source once: starred PRs live under Any repo now
+  const knowledge = state.knowledge?.tasks ? state.knowledge : null;
+  const source: Source = kind === "knowledge" && knowledge ? "knowledge"
+    : stored === "repo" || stored === "suite" ? "repo" : "quick"; // "suite" was a source once: starred PRs live under Any repo now
   // Any repo, public or private: only a private repository needs the person's own GitHub sign-in.
   const [storedVisibility, setVisibility] = useStored<string>("pr-eval-visibility", "public");
   const visibility: Visibility = storedVisibility === "private" ? "private" : "public";
@@ -79,7 +85,7 @@ export function NewRun({ state, go, hurry }: { state: AppState; go: (r: Route) =
   // What was typed: one repository to take PRs from, or links to exact pull requests.
   const pasted = React.useMemo(() => parsePasted(text), [text]);
   const pastedRepos = Object.keys(pasted.pulls);
-  const mode = source === "quick" ? "quick" : pastedRepos.length ? "pasted" : pasted.repos.length === 1 ? "repo" : pasted.repos.length ? "many" : "empty";
+  const mode = source === "knowledge" ? "knowledge" : source === "quick" ? "quick" : pastedRepos.length ? "pasted" : pasted.repos.length === 1 ? "repo" : pasted.repos.length ? "many" : "empty";
   const repo = mode === "repo" ? pasted.repos[0] : null;
 
   // The install and test commands last started with each repository come back with it.
@@ -119,21 +125,26 @@ export function NewRun({ state, go, hurry }: { state: AppState; go: (r: Route) =
   const lookups = mode === "pasted" ? pastedRepos.flatMap((r) => checked[r] ?? []) : info ? [info] : [];
   const lookupError = lookups.find((l) => l.error)?.error;
   const needsCommands = lookups.find((l) => l.repo && !l.error && l.defaults === false);
-  const prs = mode === "quick" ? state.quick.tasks : mode === "pasted" ? pullCount(pastedPulls)
+  const prs = mode === "knowledge" ? knowledge!.tasks : mode === "quick" ? state.quick.tasks : mode === "pasted" ? pullCount(pastedPulls)
     : mode === "repo" && !info?.error ? (pick === "choose" ? chosen.length : limit) : 0;
 
   // Price from a run over the same repositories when there is one: a large repository costs far more per attempt.
   const scope = (mode === "quick" ? state.quick.names ?? []
     : mode === "pasted" ? Object.keys(pastedPulls) : repo ? [repo] : [])
       .map((r) => r.toLowerCase()).sort().join(",");
-  const catalog = state.models.map((m) => ({ ...m, ...m.by_scope?.[scope] }));
+  // An answer to a written request costs cents and an attempt at a PR dollars: knowledge work prices from its own runs.
+  const catalog = state.models.map((m) => (mode === "knowledge"
+    ? { ...m, cost_per_attempt: knowledge!.estimates?.[m.key]?.cost_per_attempt, seconds_per_attempt: knowledge!.estimates?.[m.key]?.seconds_per_attempt }
+    : { ...m, ...m.by_scope?.[scope] }));
   const models = catalog.filter((m) => chosenModels.includes(m.key));
   const attempts = prs * models.length;
   const priced = models.length > 0 && models.every((m) => m.cost_per_attempt != null);
   const cost = priced ? models.reduce((s, m) => s + m.cost_per_attempt! * prs, 0) : null;
   const slowest = Math.max(0, ...models.map((m) => m.seconds_per_attempt ?? 0));
   // A run takes at least its slowest attempt, however many go at once.
-  const minutes = mode === "quick" ? QUICK_MINUTES : Math.max(1, Math.round(Math.max(slowest, (slowest * attempts) / 4) / 60));
+  const minutes = mode === "quick" ? QUICK_MINUTES
+    : mode === "knowledge" ? Math.max(2, Math.round((Math.max(slowest, (slowest * attempts) / KNOWLEDGE_AT_ONCE) + 60) / 60)) // the judges add about a minute
+      : Math.max(1, Math.round(Math.max(slowest, (slowest * attempts) / 4) / 60));
   const commandsGiven = !!(setup.trim() && test.trim());
   const left = state.spend ? Math.max(0, state.spend.cap - state.spend.spent) : null;
   const over = left != null && cost != null && prs > 0 && cost > left;
@@ -146,12 +157,12 @@ export function NewRun({ state, go, hurry }: { state: AppState; go: (r: Route) =
   const hint = state.blocked ? state.blocked
     : needsGitHub ? (privateRepos ? "Sign in with GitHub to start: a private repository is read with your own GitHub login."
       : "Sign in with GitHub to start a run.")
-    : over ? `This run would cost about ${usd(cost)}, and you have ${usd(left)} left of your ${usd(state.spend!.cap)} for the last 24 hours. Choose fewer pull requests or models.`
+    : over ? `This run would cost about ${usd(cost)}, and you have ${usd(left)} left of your ${usd(state.spend!.cap)} for the last 24 hours. Choose fewer ${mode === "knowledge" ? "models" : "pull requests or models"}.`
     : !models.length ? "Choose at least one model."
     : checking ? "Checking the pull requests on GitHub."
     : lookupError ? "Pick a repository the page can read."
     : needsCommands && !commandsGiven ? `Give the install and test commands for ${needsCommands.language}.`
-    : !prs ? (mode === "repo" && pick === "choose" ? "Choose at least one pull request." : "Name a repository or paste pull request links.")
+    : !prs ? (mode === "knowledge" ? "The knowledge-work tasks file has no tasks." : mode === "repo" && pick === "choose" ? "Choose at least one pull request." : "Name a repository or paste pull request links.")
     : "Runs keep going if you close this page.";
 
   const toggleModel = (key: string, on: boolean) => {
@@ -164,7 +175,7 @@ export function NewRun({ state, go, hurry }: { state: AppState; go: (r: Route) =
     if (blocked || starting) return;
     setError(null);
     setStarting(true);
-    const which = mode === "quick" ? { quick: true }
+    const which = mode === "knowledge" ? { knowledge: true } : mode === "quick" ? { quick: true }
       : mode === "pasted" ? { pulls: pastedPulls }
         : pick === "choose" ? { pulls: { [repo!]: chosen } } : { repo, limit };
     const res = await post("/api/runs", { ...which, models: chosenModels, setup, test });
@@ -202,19 +213,26 @@ export function NewRun({ state, go, hurry }: { state: AppState; go: (r: Route) =
   return (
     <form ref={form} onSubmit={start} onInput={() => setError(null)} aria-label="New run" className="layout-grid !p-0 gap-y-12">
       <div className="bt-main grid min-w-0 grid-cols-1 content-start gap-12">
-        <Column heading={<Step n="01">Pull requests</Step>} aside={<span className="label-mono text-muted-foreground">Merged, with tests</span>}>
-          <RadioGroup.Root value={source} onValueChange={(v) => setSource(v)} className="ev-sources" aria-label="Pull requests">
-            <SourceTile value="quick" title="Quick sample" figure={plural(state.quick.tasks, "PR")} tag="No sign-in"
-              text={`Real fixes from ${state.quick.names?.join(", ") || plural(state.quick.repos, "open-source repo")}, every attempt at once. About ${QUICK_MINUTES} minutes.`} />
-            <SourceTile value="repo" title="Your pull requests" figure="Any repo"
-              text="Use merged pull requests from a public or private GitHub repository." />
-          </RadioGroup.Root>
+        <Column heading={<Step n="01">{source === "knowledge" ? "Tasks" : "Pull requests"}</Step>}
+          aside={<span className="label-mono text-muted-foreground">{source === "knowledge" && knowledge ? sampleShape(knowledge) : "Merged, with tests"}</span>}>
+          {source !== "knowledge" && (
+            <RadioGroup.Root value={source} onValueChange={(v) => setSource(v)} className="ev-sources" aria-label="Pull requests">
+              <SourceTile value="quick" title="Quick sample" figure={plural(state.quick.tasks, "PR")} tag="No sign-in"
+                text={`Real fixes from ${state.quick.names?.join(", ") || plural(state.quick.repos, "open-source repo")}, every attempt at once. About ${QUICK_MINUTES} minutes.`} />
+              <SourceTile value="repo" title="Your pull requests" figure="Any repo"
+                text="Use merged pull requests from a public or private GitHub repository." />
+            </RadioGroup.Root>
+          )}
           {saveProblem && <div role="alert" className="bt-notice error mt-3">{saveProblem}</div>}
 
           {source === "quick" && state.github.sign_in && (!state.quick.ready || !!state.github.login) && (
             <div className="ev-panel bt-reveal">
               <GitHubAccount ref={gitHubSignIn} github={state.github} checks={state.checks} onChange={hurry} />
             </div>
+          )}
+
+          {source === "knowledge" && knowledge && (
+            <div className="ev-panel !mt-0 bt-reveal"><KnowledgeTasks knowledge={knowledge} /></div>
           )}
 
           {source === "repo" && (
@@ -305,17 +323,19 @@ export function NewRun({ state, go, hurry }: { state: AppState; go: (r: Route) =
 
       <div className="bt-aside">
         <div className="grid gap-12 lg:sticky lg:top-3">
-          <Column heading={<Step n="03">Start</Step>} aside={attempts > 0 && <span className="label-mono text-muted-foreground">{plural(attempts, "attempt")}</span>}>
+          <Column heading={<Step n="03">Start</Step>} aside={attempts > 0 && <span className="label-mono text-muted-foreground">{plural(attempts, mode === "knowledge" ? "answer" : "attempt")}</span>}>
             <div className="ev-plan">
               <div className="ev-plan-stats">
                 <PlanStat label="Estimated cost" value={<Rolling value={cost == null || !prs ? "–" : `≈ ${usd(cost)}`} />}
-                  tip={priced ? "From each model's cost per attempt in its most recent run on these repositories, or else its most recent run."
+                  tip={mode === "knowledge" ? (priced ? "From each model's cost per answer in the latest knowledge-work run. The judges' own cost is not included."
+                    : "No earlier knowledge-work run to estimate from yet. Answers cost cents each.")
+                    : priced ? "From each model's cost per attempt in its most recent run on these repositories, or else its most recent run."
                     : "No earlier run to estimate from yet."} />
                 <PlanStat label="Estimated time" value={<Rolling value={models.length && prs ? `≈ ${minutes} min` : "–"} />}
-                  tip={slowest ? `Slowest model takes about ${dur(slowest)} per attempt.` : undefined} />
+                  tip={slowest ? `Slowest model takes about ${dur(slowest)} per ${mode === "knowledge" ? "answer" : "attempt"}.` : undefined} />
               </div>
               <dl className="bt-kv ev-plan-rows">
-                <PlanRow label="Pull requests">{prs || "–"}</PlanRow>
+                <PlanRow label={mode === "knowledge" ? "Tasks" : "Pull requests"}>{prs || "–"}</PlanRow>
                 <PlanRow label="Models">
                   {models.length ? [...models.filter(isOpen), ...models.filter((m) => !isOpen(m))].map((m) => (
                     <span key={m.key} className="flex min-w-0 items-center justify-end gap-2">
@@ -324,9 +344,15 @@ export function NewRun({ state, go, hurry }: { state: AppState; go: (r: Route) =
                     </span>
                   )) : "–"}
                 </PlanRow>
-                <PlanRow label="Sandboxes at once" tip="Each attempt uses its own sandbox for the agent, then a fresh one for the hidden tests.">
-                  {!attempts ? "–" : mode === "quick" ? attempts * 2 : "≤ 16"}
-                </PlanRow>
+                {mode === "knowledge" ? (
+                  <PlanRow label="Answers at once" tip="Each answer is one API call to the model. No sandboxes.">
+                    {!attempts ? "–" : `≤ ${KNOWLEDGE_AT_ONCE}`}
+                  </PlanRow>
+                ) : (
+                  <PlanRow label="Sandboxes at once" tip="Each attempt uses its own sandbox for the agent, then a fresh one for the hidden tests.">
+                    {!attempts ? "–" : mode === "quick" ? attempts * 2 : "≤ 16"}
+                  </PlanRow>
+                )}
                 {state.spend && (
                   <PlanRow label="Last 24 hours" tip="What your runs spent on models in the last 24 hours, judges included, out of your limit.">
                     <span>{money(state.spend.spent)} <span className="text-muted-foreground">of {money(state.spend.cap)}</span></span>
@@ -358,8 +384,8 @@ export function NewRun({ state, go, hurry }: { state: AppState; go: (r: Route) =
 export function fillAgain(again: Again) {
   const links = Object.entries(again.pulls ?? {}).flatMap(([repo, numbers]) => numbers.map((n) => `https://github.com/${repo}/pull/${n}`));
   try {
-    localStorage.setItem("pr-eval-source", JSON.stringify(again.quick ? "quick" : "repo"));
-    if (!again.quick) localStorage.setItem("pr-eval-pulls", JSON.stringify(links.join("\n")));
+    if (!again.knowledge) localStorage.setItem("pr-eval-source", JSON.stringify(again.quick ? "quick" : "repo"));
+    if (!again.quick && !again.knowledge) localStorage.setItem("pr-eval-pulls", JSON.stringify(links.join("\n")));
     localStorage.setItem(MODELS_KEY, JSON.stringify(again.models));
     sessionStorage.setItem(COMMANDS, JSON.stringify({ setup: again.setup ?? "", test: again.test ?? "" }));
   } catch { /* private window: the form stays as it was */ }

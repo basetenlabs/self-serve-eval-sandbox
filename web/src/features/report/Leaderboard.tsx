@@ -49,7 +49,7 @@ export function Leaderboard({ report, ranked, colors }: { report: Report; ranked
       </div>
       <ol>
         {ranked.map((m, i) => (
-          <Row key={m.key} m={m} rank={i + 1} s={S[m.key]} swatch={colors[m.key]} judged={!!report.run.judge}
+          <Row key={m.key} m={m} rank={i + 1} s={S[m.key]} swatch={colors[m.key]} judged={!!report.run.judge} knowledge={report.run.kind === "knowledge"}
             leads={{
               solved: best.solved != null && !!S[m.key]?.valid && S[m.key].tasks_solved === best.solved,
               cost: best.cost != null && S[m.key]?.cost_per_solved === best.cost,
@@ -63,9 +63,10 @@ export function Leaderboard({ report, ranked, colors }: { report: Report; ranked
 
 const GRID = "md:grid-cols-[2.5rem_minmax(0,1.6fr)_repeat(4,minmax(0,1fr))_2rem]";
 
-function Row({ m, rank, s, swatch, leads, judged }: {
-  m: Model; rank: number; s: Summary | undefined; swatch?: SwatchT; leads: { solved?: boolean; cost?: boolean; time?: boolean }; judged: boolean;
+function Row({ m, rank, s, swatch, leads, judged, knowledge }: {
+  m: Model; rank: number; s: Summary | undefined; swatch?: SwatchT; leads: { solved?: boolean; cost?: boolean; time?: boolean }; judged: boolean; knowledge: boolean;
 }) {
+  const unit = knowledge ? "answer" : "attempt", worker = knowledge ? "model" : "agent";
   const [open, setOpen] = React.useState(false);
   if (!s) return null;
   const ci = wilson(s.solved, s.valid);
@@ -88,20 +89,21 @@ function Row({ m, rank, s, swatch, leads, judged }: {
           <span className="label-xs mt-1 block text-muted-foreground">{isOpen(m) ? "Open · served on Baseten" : "Closed · comparison"}</span>
         </span>
         <span className={cn("grid size-4 place-items-center justify-self-end text-darkGrey2 transition-transform md:order-last", open && "rotate-180")}><Down /></span>
-        <Figure label="Solved" lead={leads.solved} value={`${s.tasks_solved} solved`} note={judged ? "Tests pass, judges agree" : "Hidden tests pass"} />
-        <Figure label="Cost per solved" lead={leads.cost} value={usd(s.cost_per_solved)} note={`${usd(s.cost_per_attempt)} per attempt`} />
-        <Figure label="Time per task" lead={leads.time} value={dur(s.median_seconds)} note="Median, agent time" />
-        <Figure label="Total wall clock" value={elapsed(t?.elapsed_seconds)} note={`${t && t.timed_attempts < s.attempts ? "≥ " : ""}${elapsed(t?.total_working_seconds)} agent time`} />
+        <Figure label="Solved" lead={leads.solved} value={`${s.tasks_solved} solved`} note={knowledge ? "Judges: checklist met" : judged ? "Tests pass, judges agree" : "Hidden tests pass"} />
+        <Figure label="Cost per solved" lead={leads.cost} value={usd(s.cost_per_solved)} note={`${usd(s.cost_per_attempt)} per ${unit}`} />
+        <Figure label="Time per task" lead={leads.time} value={dur(s.median_seconds)} note={`Median, ${worker} time`} />
+        <Figure label="Total wall clock" value={elapsed(t?.elapsed_seconds)} note={`${t && t.timed_attempts < s.attempts ? "≥ " : ""}${elapsed(t?.total_working_seconds)} ${worker} time`} />
       </button>
       {open && (
         // Each detail sits under the figure it explains.
         <div className={cn("grid animate-enter grid-cols-2 gap-x-4 gap-y-4 border-t border-lightGrey2 px-3 pt-4 pb-5", GRID)}>
           <span className="hidden md:block" />
           <span className="hidden md:block" />
-          <Details items={[["Solve rate", `${pct(s.pass_at_1)} per attempt`], ["95% range", ci ? `${pct(ci[0])}–${pct(ci[1])}` : "–"]]} />
-          <Details items={[["Total cost", usd(s.cost_usd)], ["Tokens per attempt", `${compact(s.mean_input_tokens)} in / ${compact(s.mean_output_tokens)} out`]]} />
-          <Details items={[["Median turns", s.median_turns == null ? "–" : String(Math.round(s.median_turns))], ["Hit the time limit", String(s.agent_timeouts || 0)]]} />
-          <Details items={[["Not scored (infrastructure)", String(s.invalid || 0)], ...(judged ? [["Passed tests, judges said no", String(s.judge_disagreements || 0)] as const] : [])]} />
+          <Details items={[["Solve rate", `${pct(s.pass_at_1)} per ${unit}`], ["95% range", ci ? `${pct(ci[0])}–${pct(ci[1])}` : "–"]]} />
+          <Details items={[["Total cost", usd(s.cost_usd)], [`Tokens per ${unit}`, `${compact(s.mean_input_tokens)} in / ${compact(s.mean_output_tokens)} out`]]} />
+          {knowledge ? <Details items={[["Answers", String(s.attempts)], ["Solved", String(s.solved)]]} />
+            : <Details items={[["Median turns", s.median_turns == null ? "–" : String(Math.round(s.median_turns))], ["Hit the time limit", String(s.agent_timeouts || 0)]]} />}
+          <Details items={[[knowledge ? "Not scored (provider or judge)" : "Not scored (infrastructure)", String(s.invalid || 0)], ...(judged && !knowledge ? [["Passed tests, judges said no", String(s.judge_disagreements || 0)] as const] : [])]} />
         </div>
       )}
     </li>

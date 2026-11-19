@@ -1,4 +1,5 @@
 import { plural } from "./format";
+import { isKnowledge } from "./kind";
 import type { BoardRow, Cell, CellStage, CheckStage, Run } from "./types";
 
 // An attempt's steps in order. Its own sandbox and the verifier's boot together, so the first
@@ -23,6 +24,14 @@ export const STAGE: Record<string, { label: string; tone: Tone; verb?: string }>
   failed: { label: "Not solved", tone: "failed" },
   invalid: { label: "Not scored", tone: "invalid" },
 };
+
+/** A knowledge-work answer's steps: the model answers through its API, then the judges grade. */
+const KNOWLEDGE_STAGE: Record<string, { label: string; tone: Tone; verb?: string }> = {
+  agent: { label: "Answering", tone: "agent", verb: "started answering" },
+  judge: { label: "Judges reviewing", tone: "judge", verb: "judges reviewing the answer" },
+};
+
+export const stageOf = (stage: string, knowledge = false) => (knowledge && KNOWLEDGE_STAGE[stage]) || STAGE[stage];
 
 export const CHECK: Record<CheckStage | string, { label: string; tone: Tone }> = {
   passed: { label: "Checked", tone: "solved" },
@@ -70,6 +79,19 @@ export function pipeline(r: Run) {
   const leftOut = r.left_out.length;
   type State = "done" | "now" | "todo";
   const st = (ok: boolean, now: boolean): State => (ok ? "done" : now && active ? "now" : "todo");
+  if (isKnowledge(r)) {
+    const answering = cells.filter((c) => c.stage === "agent").length, judging = cells.filter((c) => c.stage === "judge").length;
+    return [
+      { key: "find", title: "Load tasks", what: "Requests with their documents", state: st(r.phase !== "collecting", r.phase === "collecting"),
+        count: b?.rows.length ? plural(b.rows.length, "task") : null },
+      { key: "code", title: "Models answer", what: "One API call per answer", state: st(done || (scored > 0 && !doing(["queued", "agent"])), doing(["queued", "agent"])),
+        count: scored ? (answering ? `${answering} answering now` : plural(scored, "answer")) : null },
+      { key: "grade", title: "Grade", what: "Judges, against a checklist", state: st(done, doing(["judge"])),
+        count: scored ? (judging ? `${judging} grading now` : `${graded} graded`) : null },
+      { key: "report", title: "Report", what: "Solved, cost, time", state: st(done && !!r.report, false),
+        count: scored ? `${finished} of ${scored} in` : null },
+    ] as { key: string; title: string; what: string; state: State; count: string | null }[];
+  }
   return [
     { key: "find", title: "Find PRs", what: "Merged, with tests", state: st(r.phase !== "collecting", r.phase === "collecting"),
       count: b?.rows.length ? `${b.rows.length} found` : r.tasks ? `${r.tasks} found` : null },

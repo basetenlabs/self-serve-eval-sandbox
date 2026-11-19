@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Tip } from "@/components/ui/tooltip";
 import { plural } from "@/lib/format";
 import { href, type Route } from "@/lib/hooks";
+import { SITE } from "@/lib/site";
 import type { AppState, Run } from "@/lib/types";
 import { useProductHero } from "@/lib/scene";
 // The still Model APIs scene (scripts/make_cube.py --family pink --scene --inline): what shows until the live scene
@@ -28,9 +29,14 @@ const fromGitHub = new URLSearchParams(location.search).get("setup_action");
 // What the terminal on the hero cube's face types, over and over.
 const FACE = ["$ pr-eval run", "replay merged PRs", "open vs closed", "hidden tests", "judges: solved"];
 
-export function HomePage({ state, error, go, hurry }: {
-  state: AppState | null; error: string | null; go: (r: Route) => void; hurry: () => void;
-}) {
+type HomeProps = { state: AppState | null; error: string | null; go: (r: Route) => void; hurry: () => void };
+
+/** The home of this page's site: coding work (merged pull requests) or knowledge work (everyday written requests). */
+export function HomePage(props: HomeProps) {
+  return (props.state?.site ?? SITE) === "knowledge" ? <KnowledgeHome {...props} /> : <CodingHome {...props} />;
+}
+
+function CodingHome({ state, error, go, hurry }: HomeProps) {
   const live = state?.runs.find((r) => isActive(r.phase));
   const last = state?.runs.find((r) => r.again);
   const [form, setForm] = React.useState(0); // a new key remounts the form, which reads what fillAgain left
@@ -89,7 +95,7 @@ export function HomePage({ state, error, go, hurry }: {
             </Tip>
           )}
         </div>
-        {state ? <NewRun key={form} state={state} go={go} hurry={hurry} /> : <ComposerSkeleton error={error} />}
+        {state ? <NewRun key={form} state={state} go={go} hurry={hurry} kind="coding" /> : <ComposerSkeleton error={error} />}
       </Surface>
 
       <Spacer />
@@ -104,6 +110,48 @@ export function HomePage({ state, error, go, hurry }: {
         {!state ? <div className="bt-skeleton h-40" aria-busy />
           : state.runs.length ? <History runs={state.runs} go={go} />
             : <Empty title="No runs yet">Start the quick sample above. Results land in about half an hour.</Empty>}
+      </Surface>
+    </>
+  );
+}
+
+/** The knowledge-work site's home: no hero, the form first, then the runs, for everyday written requests. */
+function KnowledgeHome({ state, error, go, hurry }: HomeProps) {
+  const live = state?.runs.find((r) => isActive(r.phase));
+  const last = state?.runs.find((r) => r.again);
+  const [form, setForm] = React.useState(0); // a new key remounts the form, which reads what fillAgain left
+  return (
+    <>
+      {live && <><LiveBanner run={live} /><Spacer /></>}
+
+      <Surface id="new-run" aria-labelledby="new-run-heading" className="scroll-mt-3">
+        <div className="ev-head">
+          <div>
+            <Tag>New run</Tag>
+            <h1 id="new-run-heading">Pick the models to compare</h1>
+            <p>Open models on Baseten and a closed model answer the same everyday requests. See what each gets right, what it costs and how long it takes.</p>
+          </div>
+          {last?.again && (
+            <Tip content={`The models of ${last.title}. Add a new model, then start.`}>
+              <Button variant="outline" onClick={() => { fillAgain(last.again!); setForm((n) => n + 1); }}>Same as last run</Button>
+            </Tip>
+          )}
+        </div>
+        {state ? <NewRun key={form} state={state} go={go} hurry={hurry} kind="knowledge" /> : <ComposerSkeleton error={error} />}
+      </Surface>
+
+      <Spacer />
+      <Surface id="runs" aria-labelledby="runs-heading" className="scroll-mt-3">
+        <div className="ev-head">
+          <div>
+            <Tag>History</Tag>
+            <h2 id="runs-heading">Runs</h2>
+          </div>
+          {state && state.runs.length > 0 && <span className="label-mono text-muted-foreground">{plural(state.runs.length, "run")}</span>}
+        </div>
+        {!state ? <div className="bt-skeleton h-40" aria-busy />
+          : state.runs.length ? <History runs={state.runs} go={go} />
+            : <Empty title="No runs yet">Pick the models above and start. Results land in a few minutes.</Empty>}
       </Surface>
     </>
   );
@@ -141,7 +189,7 @@ function LiveBanner({ run }: { run: Run }) {
           <span className="label-mono inline-flex items-center gap-2"><LiveDot /> Run in progress</span>
           <span className="title">{run.title}</span>
           <span className="label-mono text-muted-foreground">
-            {run.board?.sandboxes ? `${run.board.sandboxes} sandboxes live · ` : ""}{p.total ? `${p.done} of ${p.total} attempts done` : run.detail}
+            {run.board?.sandboxes ? `${run.board.sandboxes} sandboxes live · ` : ""}{p.total ? `${p.done} of ${p.total} ${run.kind === "knowledge" ? "answers" : "attempts"} done` : run.detail}
           </span>
           <span className="watch">Watch it <Chevron /></span>
           <span className="meter" aria-hidden><i style={{ transform: `scaleX(${share})` }} /></span>

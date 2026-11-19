@@ -102,6 +102,8 @@ export interface Run {
   log?: string | null;
   lost: number;
   resumable: boolean;
+  /** "knowledge" for knowledge-work tasks; absent for pull requests. */
+  kind?: string | null;
   /** On a private repository. */
   private?: boolean;
   read_only?: boolean;
@@ -115,6 +117,7 @@ export interface Run {
 /** A run's pull requests, models and commands, to start the same run again. */
 export interface Again {
   quick?: boolean;
+  knowledge?: boolean;
   pulls?: Record<string, number[]>;
   setup?: string | null;
   test?: string | null;
@@ -127,6 +130,11 @@ export interface AppState {
   runs: Run[];
   /** `ready`: its tasks are collected, so it starts without a GitHub sign-in. */
   quick: { tasks: number; repos: number; names?: string[]; ready?: boolean };
+  /** Which site this page is (`pr-eval serve --site`): coding work (merged pull requests) or knowledge work. */
+  site?: "coding" | "knowledge";
+  /** The knowledge-work site's sample, and each model's cost and time per answer from the latest run of it. */
+  knowledge?: null | { tasks: number; categories: string[]; titles: string[]; items?: { id: string; title: string; category: string; request?: string; documents?: string[]; checklist?: string[] }[];
+    estimates?: Record<string, { cost_per_attempt: number; seconds_per_attempt: number }> };
   default_limit: number;
   max_limit: number;
   /** Some run is going, anyone's: the page polls faster. */
@@ -254,6 +262,10 @@ export interface Task {
   instruction?: string;
   reference_patch?: string | null;
   test_scope?: string | null;
+  /** A knowledge-work task: its category, the documents the model read and what the judges check. */
+  category?: string;
+  documents?: { name: string; text: string }[];
+  checklist?: string[];
 }
 
 export type Outcome = "solved" | "failed" | "invalid";
@@ -312,6 +324,7 @@ export interface Report {
   run: {
     run_id: string;
     created_at: string;
+    kind?: string | null;
     attempts: number;
     tasks?: string[];
     harness_version?: string;

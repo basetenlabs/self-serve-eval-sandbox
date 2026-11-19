@@ -19,8 +19,12 @@ export function benchMarkdown(report: Report, ranked: Model[]): string {
     `| ${cols.map(() => "----").join(" | ")} |`,
     ...rows.map((r) => `| ${r.join(" | ")} |`),
     "",
-    `Claude Code ${run.harness_version || ""}, ${report.tasks.length} merged PRs from ${repos} ${repos === 1 ? "repo" : "repos"}, ` +
-      `${run.attempts} attempt(s) each. Time per task: median agent time. Total wall clock: start to last result, ` +
-      "leaving out time the run sat stopped before a resume. Cost: all valid attempts / solved attempts.",
+    run.kind === "knowledge"
+      ? `Knowledge work: ${report.tasks.length} written requests with their documents, ${run.attempts} answer(s) each through each model's API, ` +
+        "graded by judges against each task's checklist. Time per task: median per answer. Total wall clock: start to last result. " +
+        "Cost: the models' cost for all valid answers / solved answers (the judges' cost is not included)."
+      : `Claude Code ${run.harness_version || ""}, ${report.tasks.length} merged PRs from ${repos} ${repos === 1 ? "repo" : "repos"}, ` +
+        `${run.attempts} attempt(s) each. Time per task: median agent time. Total wall clock: start to last result, ` +
+        "leaving out time the run sat stopped before a resume. Cost: all valid attempts / solved attempts.",
   ].join("\n").replace(/ {2,}/g, " ");
 }
