@@ -274,7 +274,7 @@ def ask_chat(judge: Judge, system: str, user: str) -> dict:
     """Any OpenAI-compatible Chat Completions endpoint."""
     if not judge.api_key:
         return {"error": f"{judge.api_key_env} is not set"}
-    body = json.dumps({"model": judge.model, **({"response_format": {"type": "json_object"}} if judge.json_mode else {}),
+    body = json.dumps({"model": judge.model, **config.no_store(judge.base_url), **({"response_format": {"type": "json_object"}} if judge.json_mode else {}),
                        **({"reasoning_effort": judge.effort} if judge.effort else {}),
                        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}).encode()
     request = urllib.request.Request(f"{judge.base_url}/chat/completions", data=body, headers={

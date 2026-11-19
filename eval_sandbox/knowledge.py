@@ -29,7 +29,7 @@ from pathlib import Path
 
 from . import config, judge
 from .config import ROOT
-from .rundir import now, write_json
+from .rundir import forget, now, write_json
 
 DEFAULT_TASKS = ROOT / "configs" / "knowledge_tasks.toml"
 ANSWER_TIMEOUT = 300  # seconds for one answer: a reasoning model at high effort can think for minutes
@@ -177,7 +177,7 @@ def answer_chat(model: config.Model, system: str, user: str) -> dict:
     if not key:
         return {"error": f"{env or model.provider + ' key'} is not set"}
     body = {"model": model.model, "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-            **({"reasoning_effort": model.effort} if model.effort else {})}
+            **({"reasoning_effort": model.effort} if model.effort else {}), **config.no_store(config.PROVIDER_URLS[model.provider])}
     request = urllib.request.Request(f"{config.PROVIDER_URLS[model.provider]}/chat/completions",
                                      data=json.dumps(body).encode(),
                                      headers={"authorization": f"Bearer {key}", "content-type": "application/json"})
@@ -273,7 +273,8 @@ def attempt(sample: Sample, task: Task, model: config.Model, number: int, job_di
     live = folder / "stage.json"
     write_json(live, {"stage": "agent", "started_at": started, "at": started})
     system, user = sample.system(), prompt(task)
-    (folder / "prompt.md").write_text(f"{system}\n\n---\n\n{user}\n")
+    if config.KEEP_TRANSCRIPTS:
+        (folder / "prompt.md").write_text(f"{system}\n\n---\n\n{user}\n")
     clock = time.monotonic()
     got = answer(model, system, user)
     agent = {"seconds": round(time.monotonic() - clock, 1), "num_turns": 1, "tokens": got.get("tokens"),
@@ -286,7 +287,8 @@ def attempt(sample: Sample, task: Task, model: config.Model, number: int, job_di
         result.update(outcome="invalid", invalid_reason="provider-error", step="agent", log="error.log",
                       cause=f"The model's provider answered with an error: {config.redact_known(got['error'])[:240]}")
     else:
-        (folder / "answer.md").write_text(got["text"] + "\n")
+        if config.KEEP_TRANSCRIPTS:
+            (folder / "answer.md").write_text(got["text"] + "\n")
         write_json(live, {"stage": "judge", "started_at": started, "at": now()})
         verdict = grade(panel, task, got["text"], sample.context()) if panel else {"error": "no judges"}
         result["judge"] = verdict
@@ -297,6 +299,7 @@ def attempt(sample: Sample, task: Task, model: config.Model, number: int, job_di
             result["outcome"] = "solved" if verdict["verdict"] == "pass" else "failed"
     result["finished_at"] = now()
     write_json(folder / "result.json", result)
+    forget(folder)  # a resumed run's older copies, when transcripts were kept then
     live.unlink(missing_ok=True)
     return result
 

@@ -37,7 +37,7 @@ export function LivePanel({ run, models, colors, onOpen }: { run: Run; models: M
         <div className={cn("grid gap-10", active && "xl:grid-cols-[minmax(0,1fr)_360px]")}>
           <Column heading="Board" aside={<span className="label-xs text-muted-foreground">{knowledge
             ? (onOpen ? "Open a finished cell for the answer and the judges' reasons" : "One row per task · one cell per answer")
-            : (onOpen ? "Open a finished cell for its diff and trace" : "One row per PR · one cell per attempt")}</span>} className="min-w-0">
+            : (onOpen ? "Open a finished cell for its diff and the judges' reasons" : "One row per PR · one cell per attempt")}</span>} className="min-w-0">
             <Board run={run} models={models} colors={colors} now={now} onOpen={onOpen} />
             <div className="mt-4"><BoardLegend judged={run.judged !== false} knowledge={knowledge} /></div>
           </Column>

@@ -2,7 +2,7 @@
 
     .venv/bin/python hosted/deploy.py                  create or update: a release ships only once a real attempt
                                                        passes on it, before and after it serves people
-    .venv/bin/python hosted/deploy.py --seed jobs/x    also copy finished runs' reports and traces to the hosted page
+    .venv/bin/python hosted/deploy.py --seed jobs/x    also copy finished runs' reports to the hosted page
     .venv/bin/python hosted/deploy.py --delete         remove the sandbox (add --volume to drop its data too)
     .venv/bin/python hosted/deploy.py --name pr-eval-staging    a copy beside the live page, to try a release on first
     .venv/bin/python hosted/deploy.py --site knowledge  the knowledge-work page, a site of its own: sandbox
@@ -123,14 +123,15 @@ GITHUB_APP = os.environ.get("PR_EVAL_GITHUB_APP", "baseten-eval-sandbox")  # its
 LIMITS = {name: os.environ.get(name, default) for name, default in {
     "PR_EVAL_MAX_RUNS": "2", "PR_EVAL_RUNS_PER_PERSON": "1",
     "PR_EVAL_SPEND_TOTAL": "1000", "PR_EVAL_SPEND_PER_PERSON": "500"}.items()}
-# Days a run on a private repository keeps its transcripts after it ends; unset keeps them.
-RETENTION = {name: os.environ[name] for name in ["PR_EVAL_PRIVATE_RETENTION_DAYS"] if os.environ.get(name)}
+# Zero data retention: the page keeps no transcripts (it never gets PR_EVAL_KEEP_TRANSCRIPTS), and says which
+# providers keep nothing. Baseten's Model APIs always; PR_EVAL_ZDR_PROVIDERS ("anthropic,openai") names the others
+# only once the organization behind each of the page's keys has a zero data retention agreement.
+RETENTION = {name: os.environ[name] for name in ["PR_EVAL_ZDR_PROVIDERS"] if os.environ.get(name)}
 # The release: everything the page and its runs read from the repository.
 # The sign-in server (hosted/public.mjs) serves the app's own stylesheet and texture before sign-in.
 RELEASE = ["eval_sandbox", "configs", "docker", "hosted", "pyproject.toml",
            "web/src/styles/baseten.css", "web/src/styles/texture.png"]
-# A run's summary reaches the hosted page, and each attempt's condensed, redacted trace:
-# no raw transcripts or logs.
+# A run's summary and each attempt's result reach the hosted page: no transcripts, traces or logs.
 SEED_FILES = ["run.json", "report.json", "report.html"]
 # The sign-in server's package ships inside the release as installed here (`npm ci` in hosted/), so the
 # sandbox never needs a GitHub Packages token.
@@ -345,11 +346,6 @@ def seed_files(jobs: list[Path], keys: dict[str, str]) -> dict[str, bytes]:
             if LEAK.search(text) or any(value in text for value in keys.values()):
                 raise SystemExit(f"{result} looks like it holds a credential; not uploading it")
             out[f"jobs/{job.name}/trials/{result.parent.name}/result.json"] = result.read_bytes()
-            if condensed := trace.condense(result.parent):
-                text = json.dumps(condensed)
-                if LEAK.search(text) or any(value in text for value in keys.values()):
-                    raise SystemExit(f"{result.parent}'s trace still looks like it holds a credential; not uploading it")
-                out[f"jobs/{job.name}/trials/{result.parent.name}/trace.json"] = text.encode()
     return out
 
 

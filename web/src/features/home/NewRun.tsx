@@ -19,6 +19,7 @@ import { GitHubAccount, GitHubMark } from "./GitHubAccount";
 import { KnowledgeTasks, sampleShape } from "./KnowledgeTasks";
 import { type OnFavorite, PastedPulls, PullChooser, SavedPulls } from "./PullPicker";
 import { Readiness } from "./Readiness";
+import { Retention } from "./Retention";
 
 type Source = "quick" | "repo" | "knowledge";
 /** What a run tests: a codebase's merged pull requests (the coding site), or everyday written requests (the knowledge-work site). */
@@ -374,6 +375,7 @@ export function NewRun({ state, go, hurry, kind }: { state: AppState; go: (r: Ro
             </div>
           </Column>
           <Readiness state={state} />
+          <Retention state={state} />
         </div>
       </div>
     </form>

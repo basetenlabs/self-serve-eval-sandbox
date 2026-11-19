@@ -1357,7 +1357,7 @@ class AppTest(unittest.TestCase):
             (jobs / "mine" / "report.json").write_text("{}")
             page = app.App(jobs)
             with mock.patch.object(page, "checks", return_value={"sandboxes": True}), \
-                    mock.patch.object(app.config, "load", return_value=({}, SimpleNamespace(problem=lambda: None))):
+                    mock.patch.object(app.config, "load", return_value=({}, SimpleNamespace(problem=lambda: None, judges=[], chair=None))):
                 seen = {u: sorted(r["id"] for r in page.state(user=u)["runs"]) for u in ("a@x.co", "b@x.co", None)}
             # Signed in: only their own runs; "open" has no owner recorded, so it is no one's. Locally: all but theirs.
             self.assertEqual(seen, {"a@x.co": ["mine"], "b@x.co": [], None: ["open"]})
@@ -1563,7 +1563,7 @@ class AppTest(unittest.TestCase):
 
     def hosted_state(self, page: app.App, user: str | None) -> dict:
         with mock.patch.object(page, "checks", return_value={"sandboxes": True}), mock.patch.object(app, "alive", return_value=True), \
-                mock.patch.object(app.config, "load", return_value=({}, SimpleNamespace(problem=lambda: None))):
+                mock.patch.object(app.config, "load", return_value=({}, SimpleNamespace(problem=lambda: None, judges=[], chair=None))):
             return page.state(user=user)
 
     def test_how_many_runs_go_at_once_in_all_and_for_one_person(self):

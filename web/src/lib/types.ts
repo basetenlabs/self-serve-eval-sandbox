@@ -147,6 +147,9 @@ export interface AppState {
   favorites: Favorite[];
   /** Hosted: you are an admin, so you see every run and the Access page. */
   admin?: boolean;
+  /** Zero data retention: the providers this page's models and judges call, those that keep nothing, the judges
+   * outside it (they read every answer), and whether pr-eval keeps transcripts (PR_EVAL_KEEP_TRANSCRIPTS). */
+  retention?: { providers: string[]; zdr: string[]; judges_outside: string[]; transcripts: boolean };
 }
 
 /** Who reads GitHub for you. Hosted, `sign_in` offers your own GitHub sign-in; locally the `gh` CLI's login reads. */

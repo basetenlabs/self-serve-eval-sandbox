@@ -37,8 +37,9 @@ RETIRED = {"glm-5.3-fast": "glm-5.3", "deepseek-v4.1-flash-1017-fast": "deepseek
 DEFAULT_LIMIT = 10
 ACTIVE = ("collecting", "checking", "running")
 # An attempt's transcript: the agent's log, its condensed trace, the model proxy's log and the prompt.
-# A run on a private repository loses these PR_EVAL_PRIVATE_RETENTION_DAYS after it ends (unset: kept);
-# its report and each attempt's result stay.
+# Zero data retention deletes all but the proxy's log once the attempt is graded (rundir.forget). A transcript kept
+# with PR_EVAL_KEEP_TRANSCRIPTS=1, or from an earlier version, on a private repository goes
+# PR_EVAL_PRIVATE_RETENTION_DAYS after its run ends (unset: kept); its report and each attempt's result stay.
 TRANSCRIPTS = ("agent.jsonl", "agent.stderr", "trace.json", "proxy.log", "prompt.md")
 
 # Why a task was left out, in words: the check runs before any model, so none of these is a model's fault.

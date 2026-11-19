@@ -28,7 +28,7 @@ from pathlib import Path
 from . import causes, meter, runtime
 from . import judge as judge_mod
 from .config import API_KEYS, PROVIDER_URLS, Model, Panel, credential_env, redact_file, redact_known, sandbox_credential
-from .rundir import charge, now, write_json
+from .rundir import charge, forget, now, write_json
 from .tasks import TEST_FILE, Task, signatures, snapshot
 from .tasks import load as load_task
 
@@ -647,6 +647,7 @@ def run_trial(task: Task, model: Model, attempt: int, trial_dir: Path, run_id: s
 
     def finish(outcome: str, reason: str | None = None, *, step: str | None = None, cause: str | None = None,
                log: str | None = None, transient: bool = False) -> dict:
+        forget(trial_dir)  # zero data retention: the result stays, the transcript goes
         result["outcome"], result["invalid_reason"] = outcome, reason
         if outcome == "invalid":
             verifier_side = (reason or "").startswith("verifier-") and reason not in LOGS

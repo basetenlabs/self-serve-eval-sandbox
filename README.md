@@ -88,11 +88,23 @@ It needs only the model keys and the judges: no sandboxes, trial image or GitHub
 - Each attempt runs in a fresh sandbox on Baseten, in your key's team, starting from the repository as it was before the merge. Inside it, the agent and everything it starts run in a jail with no network: no GitHub, no package registries, no web tools. Its one way out is a relay beside it in the sandbox, which sends its calls to the model provider and nowhere else.
 - The agent never holds a model key. It signs in with a placeholder, and the relay, a process it can't see or read, puts the key on each call. The relay ends, and the key with it, when the agent stops.
 - When the agent stops, its sandbox is deleted. Only then do its diff and the PR's hidden tests go to a separate sandbox for grading. The agent never sees the answer.
-- Code the agent reads goes to the model being tested (Anthropic or Baseten). Diffs go to the judges (Anthropic, OpenAI and Baseten).
-- Transcripts and reports are saved locally in `jobs/`. Treat them as sensitive. Set `PR_EVAL_PRIVATE_RETENTION_DAYS` to delete a private repository's run transcripts that many days after the run ends.
+- Code the agent reads goes to the model being tested (Baseten, Anthropic or OpenAI). Diffs go to the judges (Anthropic, OpenAI and Baseten). [Zero data retention](#zero-data-retention) says what each keeps.
+- Reports are saved locally in `jobs/`; transcripts are deleted once an attempt is graded. Treat reports as sensitive: they hold each attempt's diff, its test output and the judges' reasons.
 - Sandboxes are deleted after use, and delete themselves six hours after they were made whatever became of the run. If the process is killed, `pr-eval cleanup` removes what this machine's runs left. A team's sandboxes are shared, so pr-eval only ever deletes ones it labelled for a run on this machine.
 - Setup commands are trusted: they run with network access, before the agent starts.
 - Keys come only from the environment (or, for the Claude token, the macOS Keychain; see [SETUP.md](SETUP.md)), never from files.
+
+## Zero data retention
+
+pr-eval keeps nothing it doesn't need for the report, on your machine and on Baseten's hosted page alike.
+
+- **Nothing sent is logged.** pr-eval logs no prompts, code, documents or answers. The model relay's log keeps status codes, timings and token counts.
+- **No transcripts.** An attempt's prompt, the agent's log and its trace are deleted as soon as the attempt is graded. A run keeps its report: each attempt's diff or answer, test output, the judges' verdicts and reasons, tokens, cost and time. The hosted page gets reports only, never a transcript.
+- **Nothing stored at OpenAI.** Every call to OpenAI sends `store: false`.
+- **Baseten keeps nothing.** Open models, and the Kimi K3 judge, run on Baseten Model APIs, which keep no inputs or outputs.
+- **Anthropic and OpenAI keep what your agreement with them says.** Their zero data retention is an agreement on your organization, and pr-eval can't see it from a key. With your own keys, Claude and GPT calls keep nothing only if your organization has zero data retention with that provider; pr-eval can't enforce it. The Claude Opus 5.5 and GPT-6.1 Sol judges read every answer, so this applies to a run of open models alone too.
+
+Once your keys have zero data retention, name those providers in `PR_EVAL_ZDR_PROVIDERS` (`anthropic,openai`, or one of them) and the page says every provider keeps nothing; until then it names the ones that may keep data. To keep transcripts on your machine while debugging, run with `PR_EVAL_KEEP_TRANSCRIPTS=1`; the page says so while it's set. Runs from an earlier version keep their transcripts until you delete them (`jobs/<run>/trials/*/`, everything but `result.json`, `agent.patch`, `verifier.log` and `proxy.log`).
 
 ## How it works
 

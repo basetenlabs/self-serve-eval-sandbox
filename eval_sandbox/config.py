@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -254,6 +255,33 @@ def credential_env(model: Model) -> dict[str, str]:
 # (docker/proxy.py, docker/jail.py), puts the real key on each request to the provider.
 # Which header carries each credential, and how.
 API_KEYS = {"baseten": "BASETEN_API_KEY", "openai": "OPENAI_API_KEY"}
+
+# ---------- Zero data retention ----------
+# pr-eval logs no prompts, documents, code or model output, and keeps no transcripts: an attempt's prompt,
+# the agent's log and its trace go once the attempt is graded, and a run keeps only its report.
+# PR_EVAL_KEEP_TRANSCRIPTS=1 keeps them, to debug on your own machine; the hosted page never sets it.
+KEEP_TRANSCRIPTS = os.environ.get("PR_EVAL_KEEP_TRANSCRIPTS", "").strip() == "1"
+# What a provider keeps is up to the account behind the key. Baseten's Model APIs keep no inputs or outputs,
+# whoever's key it is (docs.baseten.co/inference/model-apis/overview). Anthropic and OpenAI keep none only under
+# a zero data retention agreement on the key's organization, which pr-eval can't see from the key: name the
+# providers whose keys have one in PR_EVAL_ZDR_PROVIDERS, e.g. "anthropic,openai".
+ZDR_PROVIDERS = frozenset({"baseten"} | {name.strip().lower() for name in
+                                         os.environ.get("PR_EVAL_ZDR_PROVIDERS", "").split(",") if name.strip()})
+
+
+def company(provider: str, base_url: str = "") -> str:
+    """Whose servers a model or a judge runs on: "anthropic", "baseten", "openai", or the endpoint's host.
+    A judge's `provider` says only how it is called ("openai" is any Chat Completions endpoint)."""
+    if provider == "anthropic" or not base_url:
+        return provider
+    host = (urllib.parse.urlsplit(base_url).hostname or "").lower()
+    return next((name for name, url in PROVIDER_URLS.items() if urllib.parse.urlsplit(url).hostname == host), host)
+
+
+def no_store(base_url: str) -> dict:
+    """OpenAI's APIs can keep a response to show it again later: never, from pr-eval. Other endpoints don't
+    take the field."""
+    return {"store": False} if company("openai", base_url) == "openai" else {}
 KEY_HEADERS = {"OPENAI_API_KEY": ("Authorization", "Bearer {}"),
                "BASETEN_API_KEY": ("Authorization", "Bearer {}"),
                "ANTHROPIC_API_KEY": ("X-Api-Key", "{}"),

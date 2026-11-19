@@ -178,7 +178,19 @@ class App:
                 "default_limit": pipeline.DEFAULT_LIMIT, "max_limit": MAX_LIMIT,
                 "busy": any(r["phase"] in pipeline.ACTIVE for _, r in everyone),
                 **self.limits(everyone, runs, user),
-                "github": self.github_state(user), "favorites": self.favorites(user), "admin": admin}
+                "github": self.github_state(user), "favorites": self.favorites(user), "admin": admin,
+                "retention": self.retention(catalog, judge)}
+
+    @staticmethod
+    def retention(catalog: dict, judge: config.Panel | None) -> dict:
+        """Zero data retention, for the page to say plainly: which providers this page's models and judges
+        call, which of them keep nothing (config.ZDR_PROVIDERS), and whether pr-eval keeps transcripts."""
+        judges = {j.name: config.company(j.provider, j.base_url)
+                  for j in ([*judge.judges, *([judge.chair] if judge.chair else [])] if judge else [])}
+        called = {config.company(m.provider) for m in catalog.values()} | set(judges.values())
+        return {"providers": sorted(called), "zdr": sorted(called & config.ZDR_PROVIDERS),
+                "judges_outside": [name for name, company in judges.items() if company not in config.ZDR_PROVIDERS],
+                "transcripts": config.KEEP_TRANSCRIPTS}
 
     def everyone(self) -> list[tuple[Path, dict]]:
         """Every run of this site, whoever may see it, but the deploy's smoke tests (hosted/deploy.py): no one's to
@@ -536,7 +548,11 @@ class App:
         if not (RUN_ID.fullmatch(run_id) and RUN_ID.fullmatch(trial) and path.is_dir()
                 and self.permission(self.jobs_dir / run_id, user)):
             return {"error": "No such attempt."}
-        return trace.load(path) or {"error": "This attempt has no trace: its agent hasn't finished, or never ran."}
+        if found := trace.load(path):
+            return found
+        if not config.KEEP_TRANSCRIPTS and (path / "result.json").is_file():
+            return {"error": "No trace: this page keeps no transcripts once an attempt is graded (zero data retention)."}
+        return {"error": "This attempt has no trace: its agent hasn't finished, or never ran."}
 
     # ---------- what the page does ----------
 
