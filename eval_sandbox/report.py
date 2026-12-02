@@ -353,7 +353,7 @@ def judging(trials: list[dict]) -> dict[str, dict]:
 
 def knowledge_tasks(meta: dict) -> dict[str, dict]:
     try:
-        sample = knowledge.load(Path((meta.get("request") or {}).get("knowledge_tasks") or knowledge.DEFAULT_TASKS))
+        sample = knowledge.load(knowledge.tasks_file((meta.get("request") or {}).get("knowledge_tasks")))
     except SystemExit:
         return {}
     return {t.id: {**t.as_dict(), "repo": "", "instruction": t.request} for t in sample.tasks}

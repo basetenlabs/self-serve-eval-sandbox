@@ -1,10 +1,12 @@
+import contextlib
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
-from eval_sandbox import app, knowledge, pipeline
+from eval_sandbox import app, config, judge, knowledge, pipeline
 from eval_sandbox.config import Judge, Model, Panel
 
 
@@ -92,6 +94,63 @@ class KnowledgeTest(unittest.TestCase):
             (run / "run.json").write_text(json.dumps({"kind": "knowledge", "tasks": ["k__a"]}))
             (run / "report.json").write_text(json.dumps({"summary": {"m": {"valid": 2, "cost_per_attempt": 0.01}}}))
             self.assertEqual(pipeline.measured([run])[0], {})
+
+
+    def test_a_claude_answer_waits_for_a_place_for_claude_code_as_the_judges_do(self):
+        held = []
+
+        @contextlib.contextmanager
+        def hold(kind, *args, **kwargs):
+            held.append(kind)
+            yield True
+            held.remove(kind)
+
+        def run(*args, **kwargs):
+            self.assertEqual(held, ["judges"])
+            self.assertFalse(judge._processes.acquire(blocking=False))
+            return SimpleNamespace(stdout=json.dumps({"result": "the answer", "usage": {}}), stderr="", returncode=0)
+        model = config.load()[0]["claude-opus"]
+        judge.limit_processes(1)
+        try:
+            with mock.patch.object(knowledge.shutil, "which", return_value="/usr/bin/claude"), \
+                    mock.patch.object(config, "claude_credential", return_value={"CLAUDE_CODE_OAUTH_TOKEN": "t"}), \
+                    mock.patch.object(knowledge.slots, "hold", hold), \
+                    mock.patch.object(knowledge.subprocess, "run", side_effect=run):
+                self.assertEqual(knowledge.answer_claude(model, "system", "user")["text"], "the answer")
+        finally:
+            judge.limit_processes(None)
+        self.assertEqual(held, [])
+
+    def test_a_runs_tasks_file_is_found_after_its_release_is_pruned(self):
+        stored = knowledge.recorded(knowledge.DEFAULT_TASKS)
+        self.assertEqual(stored, "configs/knowledge_tasks.toml")
+        self.assertEqual(knowledge.tasks_file(stored), knowledge.DEFAULT_TASKS)
+        self.assertEqual(knowledge.tasks_file(None), knowledge.DEFAULT_TASKS)
+        pruned = "/data/app/releases/20261119-080000-aaaaaaa/configs/knowledge_tasks.toml"
+        self.assertEqual(knowledge.tasks_file(pruned), knowledge.DEFAULT_TASKS)
+        titles = app.report.knowledge_tasks({"request": {"knowledge_tasks": pruned}})
+        self.assertEqual(len(titles), len(knowledge.load().tasks))
+        with tempfile.TemporaryDirectory() as d:
+            own = Path(d) / "tasks.toml"
+            own.write_text("")
+            self.assertEqual(knowledge.recorded(own), str(own.resolve()))
+            self.assertEqual(knowledge.tasks_file(str(own.resolve())), own.resolve())
+
+    def test_a_finished_knowledge_run_with_answers_not_scored_can_be_resumed(self):
+        def describe(root, kind, trials):
+            path = Path(root) / kind
+            path.mkdir()
+            (path / "run.json").write_text(json.dumps({
+                "run_id": kind, "request": {"knowledge": True} if kind == "knowledge" else {"repos": ["o/r"]},
+                **({"kind": "knowledge"} if kind == "knowledge" else {}), "tasks": ["a"], "models": [],
+                "backend": "api" if kind == "knowledge" else "baseten", "status": {"phase": "done"}}))
+            (path / "report.json").write_text(json.dumps({"models": [], "summary": {}, "trials": trials}))
+            return app.App(Path(root)).describe(path)
+        trials = [{"outcome": "failed"}, {"outcome": "invalid", "invalid_reason": "judge-error"}]
+        with tempfile.TemporaryDirectory() as root:
+            answers, coding = describe(root, "knowledge", trials), describe(root, "coding", trials)
+        self.assertEqual((answers["lost"], answers["resumable"]), (1, True))
+        self.assertEqual((coding["lost"], coding["resumable"]), (0, False))
 
 
 if __name__ == "__main__":

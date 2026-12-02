@@ -71,7 +71,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from eval_sandbox import baseten, pipeline, tasks, trace  # noqa: E402
+from eval_sandbox import app, baseten, pipeline, tasks, trace  # noqa: E402
 from eval_sandbox.config import keychain  # noqa: E402
 REGION = "us-pdx-1"
 SANDBOX = "pr-eval-host"
@@ -124,7 +124,6 @@ RETENTION = {name: os.environ[name] for name in ["PR_EVAL_ZDR_PROVIDERS"] if os.
 RELEASE = ["eval_sandbox", "configs", "docker", "hosted", "pyproject.toml",
            "web/src/styles/baseten.css", "web/src/styles/texture.png", "web/src/styles/texture-dark.png",
            "web/src/styles/icons/external-link.svg"]
-# A run's summary and each attempt's result reach the hosted page: no transcripts, traces or logs.
 SEED_FILES = ["run.json", "report.json", "report.html"]
 # The sign-in server's package ships inside the release as installed here (`npm ci` in hosted/), so the
 # sandbox never needs a GitHub Packages token.
@@ -672,7 +671,8 @@ def reaches_sign_in(origin: str) -> bool:
         with urllib.request.build_opener(NoRedirect).open(urllib.request.Request(origin + "/login", headers={"accept": "text/html"}),
                                                            timeout=20) as reply:
             page = reply.read(200_000).decode(errors="replace")
-            return reply.status == 200 and "data-auth" in page and "Continue with Baseten" in page
+            return (reply.status == 200 and "data-auth" in page and "Continue with Baseten" in page
+                    and f"<title>{app.SITES[SITE]}</title>" in page)
     except (OSError, ValueError):  # HTTPError, a name that doesn't resolve, a certificate for another name
         return False
 
@@ -735,15 +735,18 @@ def main() -> int:
     parser.add_argument("--volume", action="store_true", help="with --delete, also remove its data")
     parser.add_argument("--renew", action="store_true", help="recreate the sandbox and deploy again only when it is "
                         f"{RENEW_AFTER_DAYS}+ days old and no run is going (Baseten deletes it at 7); else do nothing")
-    parser.add_argument("--name", default=SANDBOX, help="another copy, pr-eval-<something>: its own sandbox, "
+    parser.add_argument("--name", help="another copy, pr-eval-<something>: its own sandbox, "
                         "volume (<name>-data), sign-in and previews")
     parser.add_argument("--site", choices=["coding", "knowledge"], default="coding",
                         help=f"which page: coding (merged pull requests) or knowledge (everyday written requests; "
                              f"sandbox {KNOWLEDGE_SANDBOX} unless --name says)")
     args = parser.parse_args()
     SITE = args.site
-    if SITE == "knowledge" and args.name == SANDBOX:
-        args.name = KNOWLEDGE_SANDBOX
+    own, other = (KNOWLEDGE_SANDBOX, SANDBOX) if SITE == "knowledge" else (SANDBOX, KNOWLEDGE_SANDBOX)
+    args.name = args.name or own
+    if args.name == other:
+        theirs = "coding" if SITE == "knowledge" else "knowledge"
+        raise SystemExit(f"{other} and its volume {other}-data are the {theirs} site's: deploy them with --site {theirs}")
     if args.name != SANDBOX:
         if not re.fullmatch(r"pr-eval-[a-z0-9]+(-[a-z0-9]+)*", args.name) or args.name.startswith("pr-eval-host"):
             raise SystemExit("--name is pr-eval-<something>, in lower-case letters, digits and dashes")

@@ -610,7 +610,7 @@ def execute(job: Job, models: list[config.Model], settings: runner.Settings) -> 
 def execute_knowledge(job: Job, models: list[config.Model], settings: runner.Settings) -> int:
     try:
         request = job.meta.get("request") or {}
-        sample = knowledge.only(knowledge.load(Path(request.get("knowledge_tasks") or knowledge.DEFAULT_TASKS)),
+        sample = knowledge.only(knowledge.load(knowledge.tasks_file(request.get("knowledge_tasks"))),
                                 request.get("task_ids"))
         job.meta.update(tasks=[t.id for t in sample.tasks], checked=True)
         start_running(job, models, settings)

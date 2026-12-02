@@ -119,6 +119,30 @@ class SiteOrigin(unittest.TestCase):
 
 
 class KnowledgeSite(unittest.TestCase):
+    def test_a_name_that_is_the_other_sites_sandbox_is_refused(self):
+        for argv in (["--name", "pr-eval-knowledge", "--renew"], ["--site", "knowledge", "--name", "pr-eval-host"]):
+            with self.subTest(argv), mock.patch.object(sys, "argv", ["deploy.py", *argv]), \
+                    mock.patch.object(deploy, "SITE", "coding"), mock.patch.object(deploy, "SANDBOX", "pr-eval-host"), \
+                    mock.patch.object(deploy, "VOLUME", "pr-eval-host-data"), \
+                    mock.patch.object(deploy, "secrets") as keys, mock.patch.object(deploy, "host") as host:
+                with self.assertRaises(SystemExit):
+                    deploy.main()
+                self.assertEqual(deploy.SANDBOX, "pr-eval-host")
+            keys.assert_not_called()
+            host.assert_not_called()
+
+    def test_an_address_is_this_sites_only_when_its_sign_in_page_names_it(self):
+        config = (ROOT / "hosted" / "site.config.mjs").read_text()
+        self.assertTrue(all(f"'{name}'" in config for name in app.SITES.values()))
+        reply = mock.MagicMock(status=200)
+        reply.__enter__.return_value = reply
+        reply.read.return_value = (f"<title>{app.SITES['coding']}</title><div data-auth>"
+                                   "<span>Continue with Baseten</span></div>").encode()
+        with mock.patch.object(deploy.urllib.request, "build_opener", return_value=mock.Mock(open=lambda *a, **k: reply)):
+            for site, reaches in (("coding", True), ("knowledge", False)):
+                with self.subTest(site), mock.patch.object(deploy, "SITE", site):
+                    self.assertEqual(deploy.reaches_sign_in("https://eval.example"), reaches)
+
     def test_the_page_and_its_sign_in_know_their_site(self):
         started = []
         fake = mock.Mock(processes=lambda sandbox: [], start=lambda sandbox, name, **kw: started.append((name, kw)), key="k", team=None)

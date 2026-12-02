@@ -1271,6 +1271,7 @@ def trial_runner(models: list[Model], settings: Settings, run_id: str, tries: in
         try:
             return run_trial(task, model, attempt, path, run_id, settings, ready, tries)
         except Exception as exc:  # noqa: BLE001 - one broken trial must not stop the run
+            forget(path)
             result = {"trial": trial_name(task, model, attempt), "task_id": task.id, "model": model.key,
                       "attempt": attempt, "outcome": "invalid", "invalid_reason": "runner-error", "step": "runner",
                       "cause": "pr-eval itself failed on this attempt.", "log": "error.log", "transient": False,

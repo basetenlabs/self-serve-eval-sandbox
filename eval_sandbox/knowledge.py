@@ -15,7 +15,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import config, judge
+from . import config, judge, slots
 from .config import ROOT
 from .rundir import charge, forget, now, write_json
 
@@ -85,6 +85,24 @@ class Sample:
 
     def context(self) -> str:
         return f"The model works at {self.company}. Today, for this request, is {self.today}."
+
+
+def recorded(path: Path) -> str:
+    path = Path(path).resolve()
+    return str(path.relative_to(ROOT)) if path.is_relative_to(ROOT) else str(path)
+
+
+def tasks_file(value: str | None) -> Path:
+    if not value:
+        return DEFAULT_TASKS
+    path = Path(value)
+    if not path.is_absolute():
+        return ROOT / path
+    if not path.exists() and "releases" in path.parts:
+        at = len(path.parts) - 1 - path.parts[::-1].index("releases")
+        if rest := path.parts[at + 2:]:
+            return ROOT.joinpath(*rest)
+    return path
 
 
 def load(path: Path = DEFAULT_TASKS) -> Sample:
@@ -197,8 +215,9 @@ def answer_claude(model: config.Model, system: str, user: str) -> dict:
         with tempfile.TemporaryDirectory(prefix="pr-eval-answer-") as home:
             env = {"PATH": os.environ.get("PATH", ""), "HOME": home, "CLAUDE_CONFIG_DIR": home, **judge.CLAUDE_ENV, **credential}
             try:
-                done = subprocess.run(command, input=user, capture_output=True, text=True, cwd=home, env=env,
-                                      timeout=ANSWER_TIMEOUT)
+                with judge._processes or contextlib.nullcontext(), slots.hold("judges"):
+                    done = subprocess.run(command, input=user, capture_output=True, text=True, cwd=home, env=env,
+                                          timeout=ANSWER_TIMEOUT)
                 data = json.loads(done.stdout)
                 if data.get("is_error") or not str(data.get("result") or "").strip():
                     raise ValueError(str(data.get("result") or data.get("subtype") or "no answer")[:300])
@@ -218,6 +237,10 @@ def answer_claude(model: config.Model, system: str, user: str) -> dict:
 
 def trial_name(task: Task, model: config.Model, attempt: int) -> str:
     return f"{task.id}__{model.key}__{attempt}"
+
+
+def lost(result: dict) -> bool:
+    return result.get("outcome") == "invalid"
 
 
 def pending(sample: Sample, models: list[config.Model], attempts: int, job_dir: Path) -> list[tuple]:

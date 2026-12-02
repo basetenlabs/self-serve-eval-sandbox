@@ -4,9 +4,10 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
-from eval_sandbox import app, config, judge, knowledge, rundir
+from eval_sandbox import app, config, judge, knowledge, rundir, runner
 from eval_sandbox.config import Judge
 
 
@@ -57,6 +58,35 @@ class TranscriptTest(unittest.TestCase):
             (trial / "result.json").write_text("{}")
             with mock.patch.object(config, "KEEP_TRANSCRIPTS", False):
                 self.assertIn("zero data retention", app.App(jobs).trace("run-1", "t-1")["error"])
+
+    def test_a_graded_attempts_transcript_left_from_before_is_never_shown(self):
+        with tempfile.TemporaryDirectory() as d:
+            jobs = Path(d)
+            trial = jobs / "run-1" / "trials" / "t-1"
+            trial.mkdir(parents=True)
+            (jobs / "run-1" / "run.json").write_text(json.dumps({"run_id": "run-1", "status": {"phase": "done"}}))
+            (trial / "trace.json").write_text(json.dumps({"steps": ["kept from an earlier version"]}))
+            (trial / "result.json").write_text("{}")
+            with mock.patch.object(config, "KEEP_TRANSCRIPTS", False):
+                self.assertIn("zero data retention", app.App(jobs).trace("run-1", "t-1")["error"])
+            with mock.patch.object(config, "KEEP_TRANSCRIPTS", True):
+                self.assertEqual(app.App(jobs).trace("run-1", "t-1"), {"steps": ["kept from an earlier version"]})
+
+    def test_an_attempt_that_broke_after_its_agent_ran_keeps_no_transcript(self):
+        model = config.load()[0]["glm-5.4"]
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "t__glm-5.4__1"
+
+            def broken(*args):
+                path.mkdir(parents=True)
+                for name in ("prompt.md", "agent.jsonl", "agent.stderr"):
+                    (path / name).write_text("x")
+                raise ValueError("pr-eval broke")
+            with mock.patch.object(runner, "run_trial", side_effect=broken), \
+                    mock.patch.object(config, "KEEP_TRANSCRIPTS", False):
+                result = runner.trial_runner([model], runner.Settings(), "r1")((SimpleNamespace(id="t"), model, 1, path))
+            self.assertEqual(result["invalid_reason"], "runner-error")
+            self.assertEqual(sorted(p.name for p in path.iterdir()), ["error.log", "result.json"])
 
 
 class ProviderTest(unittest.TestCase):

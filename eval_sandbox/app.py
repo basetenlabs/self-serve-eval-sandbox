@@ -375,7 +375,8 @@ class App:
                                   ("pass_at_1", "solved", "tasks_solved", "valid", "cost_per_solved", "invalid")}
                        for m in data["models"] if m["key"] in data["summary"]}
         # Resume runs these again; on an escalation run, only a lost attempt no model above it can make up for.
-        lost = lost_rungs if ladder else sum(map(runner.lost, data.get("trials") or []))
+        lost_to = knowledge.lost if meta.get("kind") == "knowledge" else runner.lost
+        lost = lost_rungs if ladder else sum(map(lost_to, data.get("trials") or []))
         candidates = meta.get("candidates") or []
         tasks_dir = Path(meta.get("tasks_dir") or tasks.DEFAULT_TASKS)
         hints = meta.get("left_out_hints") or {}
@@ -564,11 +565,9 @@ class App:
         if not (RUN_ID.fullmatch(run_id) and RUN_ID.fullmatch(trial) and path.is_dir()
                 and self.permission(self.jobs_dir / run_id, user)):
             return {"error": "No such attempt."}
-        if found := trace.load(path):
-            return found
         if not config.KEEP_TRANSCRIPTS and (path / "result.json").is_file():
             return {"error": "No trace: this page keeps no transcripts once an attempt is graded (zero data retention)."}
-        return {"error": "This attempt has no trace: its agent hasn't finished, or never ran."}
+        return trace.load(path) or {"error": "This attempt has no trace: its agent hasn't finished, or never ran."}
 
     # ---------- what the page does ----------
 

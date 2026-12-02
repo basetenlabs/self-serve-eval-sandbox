@@ -79,7 +79,7 @@ def cmd_run(args) -> int:
         request = pipeline.Request(repos=repos, prs=args.pr, pulls=pulls, limit=args.limit, since=args.since, setup=args.setup,
                                    test=args.test, language=args.language, max_lines=args.max_lines, task_ids=args.task,
                                    quick=args.quick, knowledge=args.knowledge,
-                                   knowledge_tasks=str(args.knowledge_tasks.resolve()) if args.knowledge else None)
+                                   knowledge_tasks=knowledge.recorded(args.knowledge_tasks) if args.knowledge else None)
         plan = None
         if args.escalate:
             if len({m.key for m in models}) < 2:
