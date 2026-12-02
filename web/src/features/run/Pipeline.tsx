@@ -13,7 +13,7 @@ export function Pipeline({ run }: { run: Run }) {
   // A run that failed or stopped won't reach its remaining steps, so they read "–", not "Not yet".
   const active = isActive(run.phase);
   return (
-    <ol className="ev-pipeline" aria-label="Run steps">
+    <ol className="ev-pipeline" aria-label="Run steps" data-steps={steps.length}>
       {steps.map((s, i) => (
         <li key={s.key} data-state={s.state} aria-current={s.state === "now" ? "step" : undefined}>
           <div className="head">

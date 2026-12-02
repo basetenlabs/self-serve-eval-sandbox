@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Tip } from "@/components/ui/tooltip";
 import { href, type Route } from "@/lib/hooks";
 import { useMotion } from "@/lib/motion";
+import { SITE_NAME } from "@/lib/site";
 import type { AppState } from "@/lib/types";
 
 /** The page frame: the app bar on the texture, the page's White surfaces, and a one-line footer. */
@@ -26,9 +27,9 @@ export function Shell({ state, route, go, offline, children, canRequest }: {
   return (
     <div className="bt-page ev-shell" ref={page}>
       <header className="bt-appbar">
-        <a href="#/" onClick={home} className="logo" aria-label="Self-Serve Model Eval Sandbox home"><BasetenLogo /></a>
+        <a href="#/" onClick={home} className="logo" aria-label={`${SITE_NAME} home`}><BasetenLogo /></a>
         <nav aria-label="Pages">
-          <a href="#/" onClick={home} aria-current={route.page === "home" ? "page" : undefined}>Self-Serve Model Eval Sandbox</a>
+          <a href="#/" onClick={home} aria-current={route.page === "home" ? "page" : undefined}>{SITE_NAME}</a>
           {route.page === "run" && (
             <a href={href({ page: "run", id: route.id })} aria-current="page" className="crumb">{run?.title ?? route.id}</a>
           )}
@@ -51,8 +52,8 @@ export function Shell({ state, route, go, offline, children, canRequest }: {
       </header>
       <main className="ev-main">{children}</main>
       <footer className="bt-footnote ev-foot">
-        <span>Self-Serve Model Eval Sandbox</span>
-        {state && !state.github.hosted && <span className="max-sm:hidden">Also from a terminal: <code>pr-eval run --quick</code></span>}
+        <span>{SITE_NAME}</span>
+        {state && !state.github.hosted && <span className="max-sm:hidden">Also from a terminal: <code>{state.site === "knowledge" ? "pr-eval run --knowledge" : "pr-eval run --quick"}</code></span>}
       </footer>
     </div>
   );

@@ -118,6 +118,57 @@ class SiteOrigin(unittest.TestCase):
                 self.origin(bad)
 
 
+class KnowledgeSite(unittest.TestCase):
+    def test_a_name_that_is_the_other_sites_sandbox_is_refused(self):
+        for argv in (["--name", "pr-eval-knowledge", "--renew"], ["--site", "knowledge", "--name", "pr-eval-host"]):
+            with self.subTest(argv), mock.patch.object(sys, "argv", ["deploy.py", *argv]), \
+                    mock.patch.object(deploy, "SITE", "coding"), mock.patch.object(deploy, "SANDBOX", "pr-eval-host"), \
+                    mock.patch.object(deploy, "VOLUME", "pr-eval-host-data"), \
+                    mock.patch.object(deploy, "secrets") as keys, mock.patch.object(deploy, "host") as host:
+                with self.assertRaises(SystemExit):
+                    deploy.main()
+                self.assertEqual(deploy.SANDBOX, "pr-eval-host")
+            keys.assert_not_called()
+            host.assert_not_called()
+
+    def test_an_address_is_this_sites_only_when_its_sign_in_page_names_it(self):
+        config = (ROOT / "hosted" / "site.config.mjs").read_text()
+        self.assertTrue(all(f"'{name}'" in config for name in app.SITES.values()))
+        reply = mock.MagicMock(status=200)
+        reply.__enter__.return_value = reply
+        reply.read.return_value = (f"<title>{app.SITES['coding']}</title><div data-auth>"
+                                   "<span>Continue with Baseten</span></div>").encode()
+        with mock.patch.object(deploy.urllib.request, "build_opener", return_value=mock.Mock(open=lambda *a, **k: reply)):
+            for site, reaches in (("coding", True), ("knowledge", False)):
+                with self.subTest(site), mock.patch.object(deploy, "SITE", site):
+                    self.assertEqual(deploy.reaches_sign_in("https://eval.example"), reaches)
+
+    def test_the_page_and_its_sign_in_know_their_site(self):
+        started = []
+        fake = mock.Mock(processes=lambda sandbox: [], start=lambda sandbox, name, **kw: started.append((name, kw)), key="k", team=None)
+        with mock.patch.object(deploy, "CLIENT", fake), mock.patch.object(deploy, "serving"), mock.patch.object(deploy, "SITE", "knowledge"), \
+                mock.patch.object(deploy, "mail_key", return_value=None), mock.patch.object(deploy, "keychain", return_value=None):
+            deploy.start("box", "https://eval.example", "https://meter.example", {}, f"{deploy.RELEASES}/20261119-080000-aaaaaaa")
+        self.assertEqual({name.rsplit("-", 2)[0]: kw["env"]["PR_EVAL_SITE"] for name, kw in started},
+                         {"pr-eval-page": "knowledge", "pr-eval-sign-in": "knowledge"})
+
+    def test_the_smoke_task_is_a_knowledge_task(self):
+        from eval_sandbox import knowledge
+        self.assertIn(deploy.smoke_task(), {t.id for t in knowledge.load().tasks})
+
+    def test_an_answer_the_judges_graded_passes_whether_or_not_it_was_right(self):
+        answered = {"outcome": "failed", "agent": {"final_message": "Hi Dana, ..."}, "judge": {"verdict": "fail"}}
+        self.assertIsNone(deploy.knowledge_verdict({}, answered))
+        self.assertIsNone(deploy.knowledge_verdict({}, {**answered, "outcome": "solved", "judge": {"verdict": "pass"}}))
+
+    def test_a_missing_answer_or_grade_fails(self):
+        self.assertIn("without an answer", deploy.knowledge_verdict({"status": {"phase": "failed", "detail": "boom"}}, {}))
+        self.assertIn("provider-error", deploy.knowledge_verdict({}, {"outcome": "invalid", "invalid_reason": "provider-error"},
+                                                                  error="401 Unauthorized"))
+        self.assertIn("empty", deploy.knowledge_verdict({}, {"outcome": "failed", "agent": {"final_message": " "}, "judge": {"verdict": "fail"}}))
+        self.assertIn("judges", deploy.knowledge_verdict({}, {"outcome": "failed", "agent": {"final_message": "x"}, "judge": {"error": "429"}}))
+
+
 class SmokeVerdict(unittest.TestCase):
     def test_an_attempt_that_went_end_to_end_passes_whether_or_not_it_solved(self):
         self.assertIsNone(deploy.verdict({}, WENT))

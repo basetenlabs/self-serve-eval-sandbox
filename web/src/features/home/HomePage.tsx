@@ -5,9 +5,25 @@ import { Button } from "@/components/ui/button";
 import { Tip } from "@/components/ui/tooltip";
 import { plural } from "@/lib/format";
 import { href, type Route } from "@/lib/hooks";
+import { SITE, type Site } from "@/lib/site";
 import type { AppState, Run } from "@/lib/types";
 import { fillAgain, NewRun } from "./NewRun";
 import { RunsList } from "./RunsList";
+
+const COPY: Record<Site, { heading: string; lead: string; again: string; empty: string }> = {
+  coding: {
+    heading: "Pick the PRs and the models",
+    lead: "Open models on Baseten and a closed model replay your team's merged pull requests, each in its own sandbox. See what each one solves, what it costs and how long it takes.",
+    again: "The pull requests and models of",
+    empty: "Start the quick sample above. Results land in about half an hour.",
+  },
+  knowledge: {
+    heading: "Pick the models to compare",
+    lead: "Open models on Baseten and a closed model answer the same everyday requests. See what each gets right, what it costs and how long it takes.",
+    again: "The models of",
+    empty: "Pick the models above and start. Results land in a few minutes.",
+  },
+};
 
 export function HomePage({ state, error, go, hurry }: {
   state: AppState | null; error: string | null; go: (r: Route) => void; hurry: () => void;
@@ -15,6 +31,8 @@ export function HomePage({ state, error, go, hurry }: {
   const live = state?.runs.find((r) => isActive(r.phase));
   const last = state?.runs.find((r) => r.again);
   const [form, setForm] = React.useState(0); // a new key remounts the form, which reads what fillAgain left
+  const site = state?.site ?? SITE;
+  const copy = COPY[site];
   // No hero: the page opens on the form, under a one-line title (the /baseten-design skill's "Open on the content").
   return (
     <>
@@ -24,16 +42,16 @@ export function HomePage({ state, error, go, hurry }: {
         <div className="ev-head">
           <div>
             <Tag>New run</Tag>
-            <h1 id="new-run-heading">Pick the PRs and the models</h1>
-            <p>Open models on Baseten and a closed model replay your team's merged pull requests, each in its own sandbox. See what each one solves, what it costs and how long it takes.</p>
+            <h1 id="new-run-heading">{copy.heading}</h1>
+            <p>{copy.lead}</p>
           </div>
           {last?.again && (
-            <Tip content={`The pull requests and models of ${last.title}. Add a new model, then start.`}>
+            <Tip content={`${copy.again} ${last.title}. Add a new model, then start.`}>
               <Button variant="outline" onClick={() => { fillAgain(last.again!); setForm((n) => n + 1); }}>Same as last run</Button>
             </Tip>
           )}
         </div>
-        {state ? <NewRun key={form} state={state} go={go} hurry={hurry} /> : <ComposerSkeleton error={error} />}
+        {state ? <NewRun key={form} state={state} go={go} hurry={hurry} kind={site} /> : <ComposerSkeleton error={error} />}
       </Surface>
 
       <Spacer />
@@ -47,7 +65,7 @@ export function HomePage({ state, error, go, hurry }: {
         </div>
         {!state ? <div className="bt-skeleton h-40" aria-busy />
           : state.runs.length ? <History runs={state.runs} go={go} />
-            : <Empty title="No runs yet">Start the quick sample above. Results land in about half an hour.</Empty>}
+            : <Empty title="No runs yet">{copy.empty}</Empty>}
       </Surface>
     </>
   );
@@ -85,7 +103,7 @@ function LiveBanner({ run }: { run: Run }) {
           <span className="label-mono inline-flex items-center gap-2"><LiveDot /> Run in progress</span>
           <span className="title">{run.title}</span>
           <span className="label-mono text-muted-foreground">
-            {run.board?.sandboxes ? `${run.board.sandboxes} sandboxes live · ` : ""}{p.total ? `${p.done} of ${p.total} attempts done` : run.detail}
+            {run.board?.sandboxes ? `${run.board.sandboxes} sandboxes live · ` : ""}{p.total ? `${p.done} of ${p.total} ${run.kind === "knowledge" ? "answers" : "attempts"} done` : run.detail}
           </span>
           <span className="watch">Watch it <Chevron /></span>
           <span className="meter" aria-hidden><i style={{ transform: `scaleX(${share})` }} /></span>

@@ -3,7 +3,9 @@ import { BasetenLogo, Spacer, Surface } from "@/components/brand";
 import { Button } from "@/components/ui/button";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ReportHeader, Results, Tasks } from "@/features/report/ReportView";
+import { isKnowledge } from "@/lib/kind";
 import { useMotion } from "@/lib/motion";
+import { SITE_NAMES } from "@/lib/site";
 import type { Report } from "@/lib/types";
 import { useReportView } from "@/lib/view";
 
@@ -16,13 +18,14 @@ export function ReportApp({ report }: { report: Report }) {
   const served = location.protocol.startsWith("http"); // opened through pr-eval serve, not from disk
   const page = React.useRef<HTMLDivElement>(null);
   useMotion(page); // the skill's markup hooks
+  const site = SITE_NAMES[isKnowledge(report.run) ? "knowledge" : "coding"];
   return (
     <TooltipProvider>
         <div className="bt-page ev-shell" ref={page}>
           <header className="bt-appbar">
             <span className="logo"><BasetenLogo /></span>
             <nav aria-label="Pages">
-              {served ? <a href="/#/">Self-Serve Model Eval Sandbox</a> : <span className="text-[14px] text-faint">Self-Serve Model Eval Sandbox</span>}
+              {served ? <a href="/#/">{site}</a> : <span className="text-[14px] text-faint">{site}</span>}
               <a href="#" aria-current="page" className="crumb">Report</a>
             </nav>
             {served && (
@@ -52,7 +55,7 @@ export function ReportApp({ report }: { report: Report }) {
             )}
           </main>
           <footer className="bt-footnote ev-foot">
-            <span>Self-Serve Model Eval Sandbox</span>
+            <span>{site}</span>
             <span className="max-sm:hidden">Generated {new Date(report.generated_at).toLocaleString()}. The data is in report.json next to this file.</span>
           </footer>
         </div>

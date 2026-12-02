@@ -2,9 +2,11 @@
 
     .venv/bin/python hosted/deploy.py                  create or update: a release ships only once a real attempt
                                                        passes on it, before and after it serves people
-    .venv/bin/python hosted/deploy.py --seed jobs/x    also copy finished runs' reports and traces to the hosted page
+    .venv/bin/python hosted/deploy.py --seed jobs/x    also copy finished runs' reports to the hosted page
     .venv/bin/python hosted/deploy.py --delete         remove the sandbox (add --volume to drop its data too)
     .venv/bin/python hosted/deploy.py --name pr-eval-staging    a copy beside the live page, to try a release on first
+    .venv/bin/python hosted/deploy.py --site knowledge  the knowledge-work page, a site of its own: sandbox
+                                                       pr-eval-knowledge, its own volume, link, sign-in and admins
     .venv/bin/python hosted/deploy.py --renew          recreate the sandbox when Baseten's 7-day limit is near
 
 Where it runs: Baseten Sandboxes, in the team of the sandbox key below, and so do its trials: the page's
@@ -69,7 +71,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from eval_sandbox import baseten, pipeline, tasks, trace  # noqa: E402
+from eval_sandbox import app, baseten, pipeline, tasks, trace  # noqa: E402
 from eval_sandbox.config import keychain  # noqa: E402
 REGION = "us-pdx-1"
 SANDBOX = "pr-eval-host"
@@ -105,6 +107,8 @@ SMOKE_MODEL = "deepseek-v4.1-flash"
 SMOKE_AGENT_SECONDS = 360
 SMOKE_TIMEOUT = 1800  # seconds for the whole attempt: sandboxes, install, agent, hidden tests
 SMOKE_OWNER = "deploy-smoke"
+SITE = "coding"
+KNOWLEDGE_SANDBOX = "pr-eval-knowledge"
 LABELS = {"app": "pr-eval-host"}
 # One team's sandboxes and one set of keys serve everyone: runs going at once, in all and per person, and what runs
 # spent on models in the last 24 hours, in all and per person (a quick sample is about $12). However many runs go,
@@ -114,15 +118,12 @@ LIMITS = {name: os.environ.get(name, default) for name, default in {
     "PR_EVAL_MAX_RUNS": "20", "PR_EVAL_RUNS_PER_PERSON": "3",
     "PR_EVAL_ATTEMPTS_AT_ONCE": "40", "PR_EVAL_JUDGES_AT_ONCE": "4",
     "PR_EVAL_SPEND_TOTAL": "1000", "PR_EVAL_SPEND_PER_PERSON": "500"}.items()}
-# Days a run on a private repository keeps its transcripts after it ends; unset keeps them.
-RETENTION = {name: os.environ[name] for name in ["PR_EVAL_PRIVATE_RETENTION_DAYS"] if os.environ.get(name)}
+RETENTION = {name: os.environ[name] for name in ["PR_EVAL_ZDR_PROVIDERS"] if os.environ.get(name)}
 # The release: everything the page and its runs read from the repository.
 # The sign-in server (hosted/public.mjs) serves the app's own stylesheet, textures and arrow icon before sign-in.
 RELEASE = ["eval_sandbox", "configs", "docker", "hosted", "pyproject.toml",
            "web/src/styles/baseten.css", "web/src/styles/texture.png", "web/src/styles/texture-dark.png",
            "web/src/styles/icons/external-link.svg"]
-# A run's summary reaches the hosted page, and each attempt's condensed, redacted trace:
-# no raw transcripts or logs.
 SEED_FILES = ["run.json", "report.json", "report.html"]
 # The sign-in server's package ships inside the release as installed here (`npm ci` in hosted/), so the
 # sandbox never needs a GitHub Packages token.
@@ -338,11 +339,6 @@ def seed_files(jobs: list[Path], keys: dict[str, str]) -> dict[str, bytes]:
             if LEAK.search(text) or any(value in text for value in keys.values()):
                 raise SystemExit(f"{result} looks like it holds a credential; not uploading it")
             out[f"jobs/{job.name}/trials/{result.parent.name}/result.json"] = result.read_bytes()
-            if condensed := trace.condense(result.parent):
-                text = json.dumps(condensed)
-                if LEAK.search(text) or any(value in text for value in keys.values()):
-                    raise SystemExit(f"{result.parent}'s trace still looks like it holds a credential; not uploading it")
-                out[f"jobs/{job.name}/trials/{result.parent.name}/trace.json"] = text.encode()
     return out
 
 
@@ -357,7 +353,7 @@ def page_env(keys: dict[str, str], origin: str, meter: str, meter_port: int | No
     sandboxes = {"BASETEN_SANDBOX_API_KEY": client().key, **({"BASETEN_TEAM_ID": client().team} if client().team else {})}
     env = {**keys, **sandboxes,
            "PR_EVAL_PUBLIC_REPOS_ONLY": "1", "APP_ORIGIN": origin, **LIMITS, **RETENTION,
-           "PR_EVAL_METER_URL": meter, "HOME": "/data/home", "PYTHONUNBUFFERED": "1"}
+           "PR_EVAL_METER_URL": meter, "HOME": "/data/home", "PYTHONUNBUFFERED": "1", "PR_EVAL_SITE": SITE}
     if meter_port:
         env["PR_EVAL_METER_PORT"] = str(meter_port)
     name, service = GITHUB_TOKEN
@@ -383,7 +379,8 @@ def start(sandbox, origin: str, meter: str, keys: dict[str, str], release: str) 
     stamp = time.strftime("%Y%m%d-%H%M%S")
     env = page_env(keys, origin, meter, METER_PORT)
     sign_in_env = {"PORT": str(PORT), "PR_EVAL_PORT": str(PAGE_PORT), "APP_ORIGIN": origin, "BLAXEL_ENV": "prod",
-                   "AUTH_STATE_DIR": AUTH, "AUTH_ACCESS_FILE": ACCESS, "BL_SANDBOX_API": "http://localhost:8080", "NODE_ENV": "production"}
+                   "AUTH_STATE_DIR": AUTH, "AUTH_ACCESS_FILE": ACCESS, "BL_SANDBOX_API": "http://localhost:8080", "NODE_ENV": "production",
+                   "PR_EVAL_SITE": SITE}
     name, service = GITHUB_TOKEN
     print(f'Public repositories: {"on" if name in env else "off, quick sample only (no " + service + ")"}')
     if admins := os.environ.get("PR_EVAL_ADMINS"):  # the first admins, used only when there is no access list yet
@@ -523,6 +520,27 @@ def verdict(meta: dict, result: dict, error: str = "", log: str = "") -> str | N
     return None
 
 
+def knowledge_verdict(meta: dict, result: dict, error: str = "", log: str = "") -> str | None:
+    status = meta.get("status") or {}
+    if not result:
+        return (f"the run ended ({status.get('phase') or 'no status'}) without an answer: "
+                f"{status.get('detail') or 'see its log'}" + (f"\n{log}" if log else ""))
+    if result.get("outcome") == "invalid":
+        return f"the answer was not scored ({result.get('invalid_reason')})" + (f": {error}" if error else "") + (
+            f": {result['cause']}" if result.get("cause") and not error else "")
+    if not ((result.get("agent") or {}).get("final_message") or "").strip():
+        return "the model's answer was empty"
+    judge = result.get("judge") or {}
+    if judge.get("verdict") not in ("pass", "fail"):
+        return f"the judges didn't answer: {judge.get('error') or json.dumps(judge)[:300]}"
+    return None
+
+
+def smoke_task() -> str:
+    from eval_sandbox import knowledge
+    return knowledge.load().tasks[0].id
+
+
 def smoke(sandbox, release: str, keys: dict[str, str], origin: str, meter: str, task: str, label: str) -> None:
     """One real attempt with SMOKE_MODEL on `task`, run from `release` through the meter at `meter`, as a run
     the deploy owns and the page doesn't list. Raises SmokeFailed with the attempt's real cause."""
@@ -535,8 +553,8 @@ def smoke(sandbox, release: str, keys: dict[str, str], origin: str, meter: str, 
     # An owner, so the meter prices its calls; marked, so the page lists it nowhere and leaves it out of its limits.
     run(sandbox, f"mkdir -p {job} && printf %s {shlex.quote(json.dumps({'owner': SMOKE_OWNER, 'smoke': True}))} > {job}/access.json")
     command = (f"/opt/venv/bin/python -m eval_sandbox run --task {task} --models {SMOKE_MODEL} --name {run_id} "
-               f"--agent-timeout {SMOKE_AGENT_SECONDS} --tries 1 "
-               f"--jobs {APP}/jobs >> {job}/log.txt 2>&1")
+               + ("--knowledge " if SITE == "knowledge" else f"--agent-timeout {SMOKE_AGENT_SECONDS} --tries 1 ")
+               + f"--jobs {APP}/jobs >> {job}/log.txt 2>&1")
     name = f"pr-eval-{run_id}"
     began = time.time()
     client().runtime(sandbox, "POST", "/process", body={
@@ -561,8 +579,8 @@ def smoke(sandbox, release: str, keys: dict[str, str], origin: str, meter: str, 
             raise SmokeFailed(f"the attempt took over {SMOKE_TIMEOUT // 60} minutes (run {job} on the volume)")
         time.sleep(10)
     result = remote_json(sandbox, f"{trial}/result.json")
-    why = verdict(remote_json(sandbox, f"{job}/run.json"), result, remote_text(sandbox, f"{trial}/error.log"),
-                  remote_text(sandbox, f"{job}/log.txt"))
+    why = (knowledge_verdict if SITE == "knowledge" else verdict)(
+        remote_json(sandbox, f"{job}/run.json"), result, remote_text(sandbox, f"{trial}/error.log"), remote_text(sandbox, f"{job}/log.txt"))
     spent = sum(float(e.get("usd") or 0) for e in map(json.loads, filter(None, remote_text(
         sandbox, f"{job}/spend.jsonl", limit=10**7).splitlines())))
     took = f"{(time.time() - began) / 60:.1f} min, ${spent:.2f} on models"
@@ -570,8 +588,8 @@ def smoke(sandbox, release: str, keys: dict[str, str], origin: str, meter: str, 
         raise SmokeFailed(f"{why}\n(run {job} on the volume; {took})")
     review = result.get("judge") or {}
     judges = f", judges {review.get('verdict') or 'gave no verdict'}" if review else ""
-    print(f"smoke ok: {result['outcome']}, hidden tests {'passed' if result['tests'].get('passed') else 'failed'}"
-          f"{judges}; {took}", flush=True)
+    tests = "" if SITE == "knowledge" else f", hidden tests {'passed' if result['tests'].get('passed') else 'failed'}"
+    print(f"smoke ok: {result['outcome']}{tests}{judges}; {took}", flush=True)
 
 
 def roll_back(sandbox, origin: str, meter: str, keys: dict[str, str], previous: str) -> None:
@@ -653,7 +671,8 @@ def reaches_sign_in(origin: str) -> bool:
         with urllib.request.build_opener(NoRedirect).open(urllib.request.Request(origin + "/login", headers={"accept": "text/html"}),
                                                            timeout=20) as reply:
             page = reply.read(200_000).decode(errors="replace")
-            return reply.status == 200 and "data-auth" in page and "Continue with Baseten" in page
+            return (reply.status == 200 and "data-auth" in page and "Continue with Baseten" in page
+                    and f"<title>{app.SITES[SITE]}</title>" in page)
     except (OSError, ValueError):  # HTTPError, a name that doesn't resolve, a certificate for another name
         return False
 
@@ -709,16 +728,25 @@ def delete(volume: bool) -> None:
 
 
 def main() -> int:
-    global SANDBOX, VOLUME
+    global SANDBOX, VOLUME, SITE
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--seed", type=Path, nargs="*", default=[], help="finished runs to show on the hosted page")
     parser.add_argument("--delete", action="store_true", help="remove the hosted sandbox")
     parser.add_argument("--volume", action="store_true", help="with --delete, also remove its data")
     parser.add_argument("--renew", action="store_true", help="recreate the sandbox and deploy again only when it is "
                         f"{RENEW_AFTER_DAYS}+ days old and no run is going (Baseten deletes it at 7); else do nothing")
-    parser.add_argument("--name", default=SANDBOX, help="another copy, pr-eval-<something>: its own sandbox, "
+    parser.add_argument("--name", help="another copy, pr-eval-<something>: its own sandbox, "
                         "volume (<name>-data), sign-in and previews")
+    parser.add_argument("--site", choices=["coding", "knowledge"], default="coding",
+                        help=f"which page: coding (merged pull requests) or knowledge (everyday written requests; "
+                             f"sandbox {KNOWLEDGE_SANDBOX} unless --name says)")
     args = parser.parse_args()
+    SITE = args.site
+    own, other = (KNOWLEDGE_SANDBOX, SANDBOX) if SITE == "knowledge" else (SANDBOX, KNOWLEDGE_SANDBOX)
+    args.name = args.name or own
+    if args.name == other:
+        theirs = "coding" if SITE == "knowledge" else "knowledge"
+        raise SystemExit(f"{other} and its volume {other}-data are the {theirs} site's: deploy them with --site {theirs}")
     if args.name != SANDBOX:
         if not re.fullmatch(r"pr-eval-[a-z0-9]+(-[a-z0-9]+)*", args.name) or args.name.startswith("pr-eval-host"):
             raise SystemExit("--name is pr-eval-<something>, in lower-case letters, digits and dashes")
@@ -742,8 +770,11 @@ def main() -> int:
     step("Uploading the app as a new release")
     release = new_release(sandbox, release_files())
     print(release)
-    step("Copying the quick sample's tasks")
-    task = copy_quick_tasks(sandbox)
+    if SITE == "knowledge":
+        task = smoke_task()
+    else:
+        step("Copying the quick sample's tasks")
+        task = copy_quick_tasks(sandbox)
     if args.seed:
         step(f"Copying {len(args.seed)} run summaries")
         upload(sandbox, seed_files(args.seed, keys), APP)

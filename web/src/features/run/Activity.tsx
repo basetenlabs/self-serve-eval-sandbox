@@ -3,7 +3,8 @@ import { Column, LiveDot } from "@/components/brand";
 import { Badge } from "@/components/ui/badge";
 import { clock, plural, usd } from "@/lib/format";
 import type { Swatch } from "@/lib/models";
-import { CHECK, failReason, isLive, prName, STAGE, type Tone } from "@/lib/stages";
+import { isKnowledge } from "@/lib/kind";
+import { CHECK, failReason, isLive, prName, stageOf, type Tone } from "@/lib/stages";
 import type { Run } from "@/lib/types";
 import { toneStyle } from "./Board";
 import { cn } from "@/lib/utils";
@@ -23,10 +24,11 @@ export function useActivity(run: Run, labels: Record<string, string>) {
     const b = run.board;
     if (!b) return;
     const now = Date.now(), events: Event[] = [];
+    const knowledge = isKnowledge(run);
     const push = (e: Omit<Event, "id" | "at">) => primed.current && events.push({ ...e, id: next++, at: now });
     for (const row of b.rows) {
-      const name = prName(row), key = `check|${row.id}`;
-      if (seen.current.get(key) !== row.check.stage) {
+      const name = row.repo ? prName(row) : row.title, key = `check|${row.id}`;
+      if (!knowledge && seen.current.get(key) !== row.check.stage) {
         const info = CHECK[row.check.stage];
         if (row.check.stage === "passed") push({ tone: "solved", who: name, text: "passed the check: tests fail before, pass after" });
         else if (row.check.stage === "left-out") push({ tone: "idle", who: name, text: `left out: ${row.check.why || "failed the check"}` });
@@ -37,7 +39,7 @@ export function useActivity(run: Run, labels: Record<string, string>) {
         const k = `${row.id}|${c.model}|${c.attempt}`;
         if (seen.current.get(k) !== c.stage) {
           const who = `${labels[c.model] ?? c.model} · ${name}`;
-          const info = STAGE[c.stage];
+          const info = stageOf(c.stage, knowledge);
           let text = info?.verb;
           if (c.stage === "solved") text = `solved in ${clock(c.seconds ?? 0)}${c.cost != null ? ` for ${usd(c.cost)}` : ""}`;
           if (c.stage === "failed") text = `not solved${failReason(c) ? ` (${failReason(c)})` : ""}`;
@@ -49,7 +51,7 @@ export function useActivity(run: Run, labels: Record<string, string>) {
     }
     if (!primed.current) {
       const going = b.rows.flatMap((row) => row.cells).filter((c) => isLive(c.stage)).length;
-      events.push({ id: next++, at: now, tone: "idle", who: "Watching", text: `${plural(b.rows.length, "PR")}, ${plural(going, "attempt")} in flight` });
+      events.push({ id: next++, at: now, tone: "idle", who: "Watching", text: `${plural(b.rows.length, knowledge ? "task" : "PR")}, ${plural(going, knowledge ? "answer" : "attempt")} in flight` });
       primed.current = true;
     }
     if (events.length) setFeed((f) => [...events.reverse(), ...f].slice(0, 80));
@@ -57,7 +59,7 @@ export function useActivity(run: Run, labels: Record<string, string>) {
   return feed;
 }
 
-export function Activity({ feed, colors }: { feed: Event[]; colors: Record<string, Swatch> }) {
+export function Activity({ feed, colors, knowledge }: { feed: Event[]; colors: Record<string, Swatch>; knowledge?: boolean }) {
   const fresh = Date.now() - 3000;
   return (
     <Column heading="Live activity" aside={<Badge variant="live"><LiveDot />Live</Badge>} className="flex min-h-0 flex-col">
@@ -78,7 +80,7 @@ export function Activity({ feed, colors }: { feed: Event[]; colors: Record<strin
         </ol>
       ) : (
         <div className="bt-empty grid h-40 place-items-center px-6 text-center">
-          Events stream in here as sandboxes boot, agents code and the hidden tests run.
+          {knowledge ? "Events stream in here as models answer and the judges grade." : "Events stream in here as sandboxes boot, agents code and the hidden tests run."}
         </div>
       )}
     </Column>

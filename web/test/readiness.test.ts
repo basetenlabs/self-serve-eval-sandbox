@@ -19,6 +19,15 @@ describe("readiness", () => {
     expect(quickOnly.fix).not.toMatch(/[Ss]ign in/);
   });
 
+  it("asks a knowledge-work page for keys and judges, never sandboxes or GitHub", () => {
+    const off = { ...state(false), site: "knowledge" as const, judges: { on: false, judges: [], left_out: [], note: "Set ANTHROPIC_API_KEY.", cost_per_attempt: 0 } };
+    const items = readiness(off);
+    expect(items.map((i) => i.label).join(" ")).not.toMatch(/Sandboxes|GitHub|image/);
+    expect(items.at(-1)).toMatchObject({ ok: false, label: "Judges, who grade every answer" });
+    const hosted = { ...off, github: { hosted: true, public: true } };
+    expect(readiness(hosted)).toEqual([{ ok: false, label: "This page isn't ready to run", fix: "Its admins are fixing it." }]);
+  });
+
   it("keeps the gh check locally", () => {
     const github = readiness(state(false)).find((i) => i.label === "GitHub access")!;
     expect(github.ok).toBe(false);

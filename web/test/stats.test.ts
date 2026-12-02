@@ -96,11 +96,28 @@ describe("stats", () => {
       const S = { glm: s(0.6, 6, 10, 0.1, 100), sonnet: s(0.6, 6, 10, 0.1, 80) };
       const t = takeaway([glm, sonnet], S, run("bbbbbgs---"));
       expect(t.verdict).toEqual({ head: "Both models solved 6 PRs.", cost: "Both cost about the same per solved task." });
+      expect(t.headline).toBe("Anthropic's Claude Sonnet took 22% less time than GLM 4.6.");
+      expect(t.subline).toBe("Both cost about the same per solved task. Both models solved 6 PRs.");
     });
 
-    it("keeps a small lead too close to call", () => {
+    it("keeps a small lead too close to call on coding work", () => {
       const S = { glm: s(0.4, 4, 10, 0.1, 100), sonnet: s(0.6, 6, 10, 0.5, 80) };
       expect(takeaway([glm, sonnet], S, run("bbbbss----")).verdict?.head).toBe("Too close to call: Claude Sonnet solved 6 PRs, GLM 4.6 solved 4.");
+    });
+
+    it("states a small lead plainly on knowledge work and leads the headline with the cost", () => {
+      const S = { glm: s(0.4, 4, 10, 0.1, 100), sonnet: s(0.6, 6, 10, 0.5, 80) };
+      const t = takeaway([glm, sonnet], S, { ...run("bbbbss----"), run: { kind: "knowledge" } });
+      expect(t.verdict?.head).toBe("Claude Sonnet solved 6 tasks, GLM 4.6 solved 4.");
+      expect(t.headline).toBe("Baseten's GLM 4.6 is 80% cheaper per solved task than Claude Sonnet.");
+      expect(t.subline).toBe("Anthropic's Claude Sonnet took 22% less time than GLM 4.6. Claude Sonnet solved 6 tasks, GLM 4.6 solved 4.");
+    });
+
+    it("puts cost and time in one headline when the same model leads both", () => {
+      const S = { glm: s(0.6, 6, 10, 0.1, 60), sonnet: s(0.6, 6, 10, 0.69, 80) };
+      const t = takeaway([glm, sonnet], S, run("bbbbbb----"));
+      expect(t.headline).toBe("Baseten's GLM 4.6 is 86% cheaper per solved task than Claude Sonnet and took 25% less time.");
+      expect(t.subline).toBe("Both models solved the same 6 PRs.");
     });
 
     it("names a clear lead", () => {

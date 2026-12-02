@@ -10,6 +10,8 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import config
+
 # Who started the run, when someone signed in did (hosted): {"owner", "private"}. Only they see it, and
 # it counts toward their limits. The deploy's smoke runs say {"smoke": true}: no one's to see or limit.
 ACCESS = "access.json"
@@ -19,6 +21,7 @@ OVER_LIMIT = "over_limit.txt"
 # by when they were spent. Unlike the report, it keeps attempts that ended invalid or were stopped,
 # every judge, and attempts a resume runs again, each time they ran.
 SPEND_LEDGER = "spend.jsonl"
+TRANSCRIPT = ("prompt.md", "agent.jsonl", "agent.stderr", "trace.json", "answer.md")
 _ledger_lock = threading.Lock()
 
 
@@ -54,3 +57,10 @@ def charge(trial_dir: Path, kind: str, model: str, usd: float | None) -> None:
             ledger.write(line + "\n")
     except OSError as exc:  # the attempt's own records still hold it
         print(f"(spend not recorded for {trial_dir.name}: {exc})", flush=True)
+
+
+def forget(trial_dir: Path) -> None:
+    if config.KEEP_TRANSCRIPTS:
+        return
+    for name in TRANSCRIPT:
+        (trial_dir / name).unlink(missing_ok=True)

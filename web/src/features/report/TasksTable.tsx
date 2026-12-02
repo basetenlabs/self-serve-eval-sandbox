@@ -4,6 +4,7 @@ import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Table, TBody, TD, TH, THead, TR } from "@/components/ui/table";
 import { Tip } from "@/components/ui/tooltip";
+import { plural } from "@/lib/format";
 import { INK_BLACK, type Swatch as SwatchT } from "@/lib/models";
 import type { Model, Report, Task, Trial } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -55,12 +56,14 @@ export function TasksTable({ report, ranked, colors, openId: given, onOpen }: {
   const setOpenId = onOpen ?? setOwnId;
   const tasks = report.tasks;
   const trialsFor = useTrialsFor(report);
-  const languages = [...new Set(tasks.map((t) => t.language).filter(Boolean) as string[])].sort();
+  const knowledge = report.run.kind === "knowledge";
+  const group = (t: Task) => (knowledge ? t.category : t.language) || "";
+  const languages = [...new Set(tasks.map(group).filter(Boolean))].sort();
   const repos = [...new Set(tasks.map((t) => t.repo))].sort();
   const needle = q.trim().toLowerCase();
   const rows = tasks.filter((t) =>
-    (!lang || t.language === lang) && (!repo || t.repo === repo) &&
-    (!needle || `${t.title} ${t.repo} ${t.pr ?? ""}`.toLowerCase().includes(needle)) &&
+    (!lang || group(t) === lang) && (!repo || t.repo === repo) &&
+    (!needle || `${t.title} ${t.repo} ${t.pr ?? ""} ${t.category ?? ""}`.toLowerCase().includes(needle)) &&
     (!show || taskState(t, ranked, trialsFor)[show as "split" | "unsolved" | "invalid"]));
   const attempts = report.run.attempts || 1;
   const current = openId ? tasks.find((t) => t.id === openId) ?? null : null;
@@ -69,16 +72,16 @@ export function TasksTable({ report, ranked, colors, openId: given, onOpen }: {
     <Column heading="Tasks" aside={<span className="label-mono text-muted-foreground">{rows.length} of {tasks.length}</span>}>
       <div className="mb-4 flex flex-wrap items-center gap-2">
         <div className="relative min-w-56 flex-1">
-          <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search title, repo or PR" aria-label="Search tasks" type="search" />
+          <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder={knowledge ? "Search title or subject" : "Search title, repo or PR"} aria-label="Search tasks" type="search" />
         </div>
-        {languages.length > 1 && <Select label="Language" value={lang} onValueChange={setLang} allLabel="All languages" options={languages.map((l) => ({ value: l, label: l }))} />}
+        {languages.length > 1 && <Select label={knowledge ? "Subject" : "Language"} value={lang} onValueChange={setLang} allLabel={knowledge ? "All subjects" : "All languages"} options={languages.map((l) => ({ value: l, label: l }))} />}
         {repos.length > 1 && <Select label="Repository" value={repo} onValueChange={setRepo} allLabel="All repositories" options={repos.map((r) => ({ value: r, label: r }))} className="max-w-64" />}
         <Select label="Show" value={show} onValueChange={setShow} allLabel="All tasks" options={SHOW} />
       </div>
       <div className="mb-3 flex flex-wrap items-center gap-x-5 gap-y-2 text-[12px] text-muted-foreground">
         <span className="inline-flex items-center gap-1.5"><Pip outcome="solved" fill={colors[ranked[0]?.key]?.fill} ink={colors[ranked[0]?.key]?.ink} small />Solved, in the model's colour</span>
         <span className="inline-flex items-center gap-1.5"><Pip outcome="failed" small />Not solved</span>
-        <span className="inline-flex items-center gap-1.5"><Pip outcome="invalid" small />Not scored: setup, sandbox or provider trouble</span>
+        <span className="inline-flex items-center gap-1.5"><Pip outcome="invalid" small />{knowledge ? "Not scored: provider or judge trouble" : "Not scored: setup, sandbox or provider trouble"}</span>
         <span className="inline-flex items-center gap-1.5"><Pip small />Not run yet</span>
       </div>
       <ul className="grid gap-px bg-lightGrey2 md:hidden" aria-label="Tasks">
@@ -88,7 +91,7 @@ export function TasksTable({ report, ranked, colors, openId: given, onOpen }: {
               <span className="min-w-0">
                 <span className="line-clamp-2 text-[14px] font-medium">{t.title}</span>
                 <span className="mt-0.5 block break-words font-mono text-[12px] text-muted-foreground">
-                  {t.repo} #{t.pr ?? ""}{t.language ? ` · ${t.language}` : ""}{t.size ? ` · ${t.lines_changed}\u00a0lines` : ""}
+                  {knowledge ? t.category : <>{t.repo} #{t.pr ?? ""}{t.language ? ` · ${t.language}` : ""}{t.size ? ` · ${t.lines_changed}\u00a0lines` : ""}</>}
                 </span>
               </span>
               <span className="grid grid-cols-2 gap-x-3 gap-y-1.5">
@@ -115,8 +118,8 @@ export function TasksTable({ report, ranked, colors, openId: given, onOpen }: {
           <THead>
             <TR>
               <TH className="pl-4">Task</TH>
-              <TH>Language</TH>
-              <TH>Size</TH>
+              <TH>{knowledge ? "Subject" : "Language"}</TH>
+              <TH>{knowledge ? "Checklist" : "Size"}</TH>
               {ranked.map((m) => {
                 const s = report.summary[m.key];
                 return (
@@ -139,17 +142,17 @@ export function TasksTable({ report, ranked, colors, openId: given, onOpen }: {
               >
                 <TD className="max-w-[360px] pl-4">
                   <div className="truncate font-medium" title={t.title}>{t.title}</div>
-                  <div className="mt-0.5 font-mono text-[12px] text-muted-foreground">{t.repo} #{t.pr ?? ""}</div>
+                  <div className="mt-0.5 font-mono text-[12px] text-muted-foreground">{knowledge ? plural(t.documents?.length ?? 0, "document") : `${t.repo} #${t.pr ?? ""}`}</div>
                 </TD>
-                <TD><span className="label-xs text-muted-foreground">{t.language || "–"}</span></TD>
-                <TD className="whitespace-nowrap text-[14px] text-muted-foreground">{t.size ? `${t.size} · ${t.lines_changed} lines` : "–"}</TD>
+                <TD><span className="label-xs text-muted-foreground">{group(t) || "–"}</span></TD>
+                <TD className="whitespace-nowrap text-[14px] text-muted-foreground">{knowledge ? plural(t.checklist?.length ?? 0, "point") : t.size ? `${t.size} · ${t.lines_changed} lines` : "–"}</TD>
                 {ranked.map((m) => {
                   const ts = trialsFor(t.id, m.key);
                   return (
                     <TD key={m.key}>
                       <div className="flex gap-0.5">
                         {ts.map((r) => (
-                          <Tip key={r.attempt} content={`Attempt ${r.attempt}: ${r.outcome === "invalid" ? `not scored${r.cause || r.invalid_reason ? ` (${r.cause || r.invalid_reason})` : ""}` : r.outcome === "solved" ? "solved" : "not solved"}${(r.try ?? 1) > 1 ? (r.outcome === "solved" ? ` on try ${r.try}` : ` after ${r.try} tries`) : ""}`}>
+                          <Tip key={r.attempt} content={`${knowledge ? "Answer" : "Attempt"} ${r.attempt}: ${r.outcome === "invalid" ? `not scored${r.cause || r.invalid_reason ? ` (${r.cause || r.invalid_reason})` : ""}` : r.outcome === "solved" ? "solved" : "not solved"}${(r.try ?? 1) > 1 ? (r.outcome === "solved" ? ` on try ${r.try}` : ` after ${r.try} tries`) : ""}`}>
                             <span><Pip outcome={r.outcome} fill={colors[m.key]?.fill} ink={colors[m.key]?.ink} /></span>
                           </Tip>
                         ))}

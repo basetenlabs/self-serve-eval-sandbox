@@ -1,5 +1,6 @@
 import { Column, DeltaChip, Swatch } from "@/components/brand";
 import { DASH, dur, pct, usd } from "@/lib/format";
+import { isKnowledge } from "@/lib/kind";
 import { isOpen, servedBy, type Swatch as SwatchT } from "@/lib/models";
 import { type Lead, solvedShare, type Takeaway } from "@/lib/stats";
 import type { Model, Report, Summary } from "@/lib/types";
@@ -12,6 +13,7 @@ import { Scatter } from "./Scatter";
  */
 export function Simple({ report, ranked, colors, t }: { report: Report; ranked: Model[]; colors: Record<string, SwatchT>; t: Takeaway }) {
   const S = report.summary;
+  const knowledge = isKnowledge(report.run);
   // Baseten's open models first, then the comparison, as in the side by side; each best first.
   const shown = [...ranked.filter(isOpen), ...ranked.filter((m) => !isOpen(m))].filter((m) => S[m.key]);
   // The side by side's chips. Solve rate only without a PR-by-PR count, which the headline already says. Not on a
@@ -35,7 +37,7 @@ export function Simple({ report, ranked, colors, t }: { report: Report; ranked: 
         <Column heading="Every model">
           <ul>
             {shown.map((m) => (
-              <Row key={m.key} m={m} s={S[m.key]} swatch={colors[m.key]} unscored={report.complete && !report.escalation ? report.tasks.length - S[m.key].tasks : 0} />
+              <Row key={m.key} m={m} s={S[m.key]} swatch={colors[m.key]} unscored={report.complete && !report.escalation ? report.tasks.length - S[m.key].tasks : 0} knowledge={knowledge} />
             ))}
           </ul>
         </Column>
@@ -46,7 +48,7 @@ export function Simple({ report, ranked, colors, t }: { report: Report; ranked: 
 }
 
 /** One model: PRs solved of those it was scored on, cost per solved task and time per task. */
-function Row({ m, s, swatch, unscored }: { m: Model; s: Summary; swatch?: SwatchT; unscored: number }) {
+function Row({ m, s, swatch, unscored, knowledge }: { m: Model; s: Summary; swatch?: SwatchT; unscored: number; knowledge: boolean }) {
   return (
     <li className="border-b border-lightGrey2 py-5 first:pt-1">
       <div className="flex min-w-0 items-center gap-2.5">
@@ -56,11 +58,11 @@ function Row({ m, s, swatch, unscored }: { m: Model; s: Summary; swatch?: Swatch
       </div>
       {/* One row each for labels, values and notes, so a label that wraps on a phone keeps the values level. */}
       <div className="mt-3 grid grid-cols-3 grid-rows-[auto_auto_auto] gap-x-4">
-        <Figure label="PRs solved" value={s.valid ? `${s.tasks_solved} of ${s.tasks}` : DASH}
+        <Figure label={knowledge ? "Tasks solved" : "PRs solved"} value={s.valid ? `${s.tasks_solved} of ${s.tasks}` : DASH}
           note={s.valid ? `${pct(solvedShare(s))}${unscored > 0 ? ` · ${unscored} not scored` : ""}` : "None scored"} />
         <Figure label="Cost per solved task" value={usd(s.cost_per_solved)}
           note={s.cost_per_solved != null ? `${usd(s.cost_usd)} in total` : s.valid && !s.solved ? "Solved none" : "Not measured"} />
-        <Figure label="Time per task" value={dur(s.median_seconds)} note="Median, agent time" />
+        <Figure label="Time per task" value={dur(s.median_seconds)} note={knowledge ? "Median, model time" : "Median, agent time"} />
       </div>
     </li>
   );

@@ -1462,6 +1462,53 @@ class AppTest(unittest.TestCase):
         self.assertEqual(app.again({"request": {"quick": True}, "models": fast}),
                          {"quick": True, "models": ["claude-opus", "deepseek-v4.1-flash", "glm-5.3"], "judges": False})
 
+    def test_each_site_lists_starts_and_resumes_only_its_own_runs(self):
+        with tempfile.TemporaryDirectory() as d:
+            jobs = Path(d)
+            for run_id, extra in (("coding-1", {"request": {"repos": ["o/r"]}, "backend": "baseten"}),
+                                  ("knowledge-1", {"request": {"knowledge": True}, "kind": "knowledge", "backend": "api"})):
+                (jobs / run_id).mkdir()
+                (jobs / run_id / "run.json").write_text(json.dumps({"run_id": run_id, "tasks": [], "models": [], **extra,
+                                                                    "status": {"phase": "stopped"}}))
+            coding, knowledge_page = app.App(jobs), app.App(jobs, site="knowledge")
+            self.assertEqual([r["id"] for _, r in coding.everyone()], ["coding-1"])
+            self.assertEqual([r["id"] for _, r in knowledge_page.everyone()], ["knowledge-1"])
+            self.assertIsNone(coding.manageable_run("knowledge-1"))
+            self.assertIsNone(knowledge_page.manageable_run("coding-1"))
+            self.assertEqual(knowledge_page.manageable_run("knowledge-1")["id"], "knowledge-1")
+            with mock.patch.object(coding, "state", return_value={"blocked": None}), \
+                    mock.patch.object(knowledge_page, "state", return_value={"blocked": None}):
+                self.assertIn("knowledge-work page", coding._start({"knowledge": True, "models": ["m"]})["error"])
+                self.assertIn("knowledge-work tasks only", knowledge_page._start({"quick": True, "models": ["m"]})["error"])
+        with self.assertRaises(ValueError):
+            app.App(Path("/nonexistent"), site="other")
+
+    def test_the_knowledge_site_checks_no_sandboxes_or_github(self):
+        with mock.patch.object(app.runtime, "check_connection", side_effect=AssertionError("no sandboxes")), \
+                mock.patch.object(app.subprocess, "run", side_effect=AssertionError("no gh")):
+            checked = app.App(Path("/nonexistent"), site="knowledge").check()
+        self.assertEqual((checked["sandboxes"], checked["gh"], checked["image"]), (False, False, False))
+
+    def test_a_knowledge_run_needs_the_judges(self):
+        page = app.App(Path("/nonexistent"), site="knowledge")
+        state = {"blocked": None, "judges": {"on": False, "note": "No judge key is set."}, "knowledge": {"tasks": 3}}
+        with mock.patch.object(page, "state", return_value=state), mock.patch.object(app.pipeline, "preflight"), \
+                mock.patch.object(page, "spawn") as spawn:
+            answer = page._start({"knowledge": True, "models": ["m"]})
+        self.assertEqual(answer["error"], "The judges grade every knowledge-work answer, and none can run here. "
+                                          "No judge key is set.")
+        spawn.assert_not_called()
+
+    def test_the_page_is_marked_with_its_site(self):
+        built = app.PAGE.read_bytes()
+        for site, title in (("coding", "Self-Serve Model Eval Sandbox"), ("knowledge", "Knowledge Work Model Eval")):
+            handler = SimpleNamespace(app=app.App(Path("/nonexistent"), site=site))
+            marked = app.Handler.with_site(handler, built)
+            tag = marked[marked.index(b"<html"):marked.index(b">", marked.index(b"<html")) + 1]
+            self.assertEqual(b'data-site="knowledge"' in tag, site == "knowledge")
+            self.assertIn(b'lang="en"', tag)
+            self.assertIn(f"<title>{title} \u00b7 Baseten</title>".encode(), marked)
+
     def test_a_run_with_a_retired_model_is_not_resumed(self):
         page = app.App(Path("/nonexistent"))
         run = {"resumable": True, "models": [{"key": "claude-opus", "label": "Claude Opus 5.5"},

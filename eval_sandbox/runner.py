@@ -30,7 +30,7 @@ from pathlib import Path
 from . import causes, meter, pi, runtime, slots, tasks
 from . import judge as judge_mod
 from .config import API_KEYS, PROVIDER_URLS, Model, Panel, credential_env, redact_file, redact_known, sandbox_credential
-from .rundir import charge, now, read_json, write_json
+from .rundir import charge, forget, now, read_json, write_json
 from .tasks import AGENT_SECONDS, TEST_FILE, Task, signatures, snapshot
 from .tasks import load as load_task
 
@@ -814,6 +814,7 @@ def run_trial(task: Task, model: Model, attempt: int, trial_dir: Path, run_id: s
 
     def finish(outcome: str, reason: str | None = None, *, step: str | None = None, cause: str | None = None,
                log: str | None = None, transient: bool = False) -> dict:
+        forget(trial_dir)
         result["outcome"], result["invalid_reason"] = outcome, reason
         if outcome == "invalid":
             verifier_side = (reason or "").startswith("verifier-") and reason not in LOGS
@@ -966,9 +967,8 @@ def judge_attempt(judge: Panel, task: Task, patch: str, tests: dict, test_output
     started = time.monotonic()
     verdict = judge_mod.grade(judge, task, patch, tests, test_output)
     verdict["seconds"] = round(time.monotonic() - started, 1)
-    for vote in [*(verdict.get("panel") or []), *([verdict["chair"]] if verdict.get("chair") else [])]:
-        if vote.get("cost_usd") is not None or vote.get("input_tokens") is not None:  # it answered, so it was paid
-            charge(trial_dir, "judge", vote.get("model") or "", vote.get("cost_usd"))
+    for vote in judge_mod.paid(verdict):
+        charge(trial_dir, "judge", vote.get("model") or "", vote.get("cost_usd"))
     write_json(trial_dir / "judge.json", verdict)
     return verdict
 
@@ -1271,6 +1271,7 @@ def trial_runner(models: list[Model], settings: Settings, run_id: str, tries: in
         try:
             return run_trial(task, model, attempt, path, run_id, settings, ready, tries)
         except Exception as exc:  # noqa: BLE001 - one broken trial must not stop the run
+            forget(path)
             result = {"trial": trial_name(task, model, attempt), "task_id": task.id, "model": model.key,
                       "attempt": attempt, "outcome": "invalid", "invalid_reason": "runner-error", "step": "runner",
                       "cause": "pr-eval itself failed on this attempt.", "log": "error.log", "transient": False,

@@ -1,4 +1,5 @@
 import { dur, durShown, pct, plural, usd, usdShown } from "./format";
+import { isKnowledge, say } from "./kind";
 import { isOpen, whose } from "./models";
 import type { Model, Report, Summary, Task, Trial } from "./types";
 
@@ -21,6 +22,8 @@ export function rank<T extends Model>(models: T[], S: Record<string, Summary | u
 
 export interface Takeaway {
   sentence: string;
+  headline: string;
+  subline?: string;
   /** The paired verdict, split for the report's headline: who solved more, then the cost line. */
   verdict?: { head: string; cost?: string };
   pairs?: Paired;
@@ -168,7 +171,7 @@ function signTest(x: number, y: number): number {
 /** "Both models solved the same 6 PRs." Worded around solved work. A lead only counts as clear when
  *  the PRs one model solved and the other didn't make it unlikely by chance; otherwise it's too close to call.
  *  With more models shown than these two, it names them. */
-function verdict(open: Model, closed: Model, p: Paired, cost: Lead | undefined, many: boolean): { head: string; cost?: string } {
+function verdict(open: Model, closed: Model, p: Paired, cost: Lead | undefined, many: boolean, knowledge: boolean): { head: string; cost?: string } {
   const o = p.both.length + p.open.length, c = p.both.length + p.closed.length;
   const both = many ? `${open.label} and ${closed.label}` : "Both models";
   let head: string;
@@ -177,7 +180,7 @@ function verdict(open: Model, closed: Model, p: Paired, cost: Lead | undefined, 
   else {
     const [lead, x, other, y] = o > c ? [open, o, closed, c] : [closed, c, open, o];
     const counts = `${lead.label} solved ${plural(x, "PR")}, ${other.label} solved ${y}.`;
-    head = signTest(p.open.length, p.closed.length) < 0.05 ? counts : `Too close to call: ${counts}`;
+    head = knowledge || signTest(p.open.length, p.closed.length) < 0.05 ? counts : `Too close to call: ${counts}`;
   }
   return cost ? { head, cost: costLine(cost, [open, closed], many) } : { head };
 }
@@ -200,14 +203,24 @@ function costLine(c: Lead, pair: Model[], many: boolean): string {
  * each put the best open model on that metric against the closed one, so a third model that costs
  * least is never left out of the comparison.
  */
-export function takeaway(models: Model[], S: Record<string, Summary | undefined>, report?: Pick<Report, "tasks" | "trials">): Takeaway {
+export function takeaway(models: Model[], S: Record<string, Summary | undefined>, report?: Pick<Report, "tasks" | "trials"> & { run?: { kind?: string | null } }): Takeaway {
+  const t = takeawayOf(models, S, report, isKnowledge(report?.run));
+  if (!isKnowledge(report?.run)) return t;
+  const k = (s: string) => say(s, true);
+  const fix = (l?: Lead) => l && { ...l, chip: k(l.chip), note: k(l.note), solved: k(l.solved) };
+  return { ...t, sentence: k(t.sentence), headline: k(t.headline), subline: t.subline && k(t.subline), verdict: t.verdict && { head: k(t.verdict.head), cost: t.verdict.cost && k(t.verdict.cost) },
+    solve: fix(t.solve), cost: fix(t.cost), time: fix(t.time) };
+}
+
+function takeawayOf(models: Model[], S: Record<string, Summary | undefined>, report: Pick<Report, "tasks" | "trials"> | undefined, knowledge: boolean): Takeaway {
   const valid = models.filter((m) => S[m.key]?.valid);
   const leads = { solve: lead(valid, S, "pass_at_1"), cost: lead(valid, S, "cost_per_solved"), time: lead(valid, S, "median_seconds") };
   const closed = valid.find((m) => !isOpen(m));
   const opens = valid.filter(isOpen);
   if (!closed || !opens.length) {
     const top = rank(valid, S)[0];
-    return { sentence: top ? `${top.label} solved ${plural(S[top.key]!.tasks_solved, "PR")}.` : "No finished attempts yet.", ...leads };
+    const sentence = top ? `${top.label} solved ${plural(S[top.key]!.tasks_solved, "PR")}.` : "No finished attempts yet.";
+    return { sentence, ...headlines(leads.cost, leads.time, sentence), ...leads };
   }
   const s = (m: Model) => S[m.key]!;
   const strongest = [...opens].sort((a, b) => (s(b).pass_at_1 ?? 0) - (s(a).pass_at_1 ?? 0) ||
@@ -237,9 +250,24 @@ export function takeaway(models: Model[], S: Record<string, Summary | undefined>
   const after = cost && !same ? ` ${costLine(cost, [open, closed], many)}` : "";
 
   const pairs = report ? paired(report, open, closed) : undefined;
-  const v = pairs?.n ? verdict(open, closed, pairs, cost, many) : undefined;
+  const v = pairs?.n ? verdict(open, closed, pairs, cost, many, knowledge) : undefined;
   const sentence = v ? [v.head, v.cost].filter(Boolean).join(" ") : `${quality}${tail}.${after}`;
-  return { sentence, verdict: v, pairs, open, closed, ...leads };
+  return { sentence, ...headlines(cost, leads.time, v ? v.head : `${quality}.`), verdict: v, pairs, open, closed, ...leads };
+}
+
+function headlines(cost: Lead | undefined, time: Lead | undefined, solved: string): { headline: string; subline?: string } {
+  const c = cost && !cost.tie ? cost : undefined, t = time && !time.tie ? time : undefined;
+  const took = (l: Lead) => LEAD_WORDS.median_seconds.says(l.gap);
+  const join = (...parts: (string | false | undefined)[]) => parts.filter(Boolean).join(" ") || undefined;
+  if (c) {
+    const both = !!t && t.model.key === c.model.key && t.vs.key === c.vs.key;
+    return {
+      headline: `${whose(c.model)} is ${c.text} per solved task than ${c.vs.label}${both ? ` and ${took(t!)}` : ""}.`,
+      subline: join(t && !both && `${whose(t.model)} ${took(t)} than ${t.vs.label}.`, solved),
+    };
+  }
+  if (t) return { headline: `${whose(t.model)} ${took(t)} than ${t.vs.label}.`, subline: join(cost && "Both cost about the same per solved task.", solved) };
+  return { headline: solved, subline: cost ? `${cost.model.label} and ${cost.vs.label} cost about the same per solved task.` : undefined };
 }
 
 /** A model's share of the PRs it has a scored attempt on that it solved, or null before one is scored. */

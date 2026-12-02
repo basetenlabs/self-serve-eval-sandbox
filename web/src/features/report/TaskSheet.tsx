@@ -5,6 +5,7 @@ import { Badge } from "@/components/ui/badge";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { compact, day, dur, plural, usd } from "@/lib/format";
+import { isKnowledge } from "@/lib/kind";
 import type { Swatch as SwatchT } from "@/lib/models";
 import type { EarlierTry, Model, Report, Task, Trial, Vote } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -25,6 +26,7 @@ export function TaskSheet({ task, report, ranked, colors, trialsFor, onClose }: 
 }
 
 function Body({ task: t, report, ranked, colors, trialsFor }: { task: Task; report: Report; ranked: Model[]; colors: Record<string, SwatchT>; trialsFor: TrialsFor }) {
+  if (isKnowledge(report.run)) return <KnowledgeBody task={t} report={report} ranked={ranked} colors={colors} trialsFor={trialsFor} />;
   const scope = !t.test_scope ? "the PR's tests" : t.test_scope.startsWith("the ") ? t.test_scope : `the ${t.test_scope}`;
   const unsolved = taskState(t, ranked, trialsFor).unsolved;
   return (
@@ -61,6 +63,102 @@ function Body({ task: t, report, ranked, colors, trialsFor }: { task: Task; repo
         </div>
       </div>
     </>
+  );
+}
+
+function KnowledgeBody({ task: t, report, ranked, colors, trialsFor }: { task: Task; report: Report; ranked: Model[]; colors: Record<string, SwatchT>; trialsFor: TrialsFor }) {
+  const unsolved = taskState(t, ranked, trialsFor).unsolved;
+  const documents = t.documents ?? [], checklist = t.checklist ?? [];
+  const panel = (report.run.judge?.panel?.length ?? 1) > 1;
+  return (
+    <>
+      <div className="border-b border-lightGrey2 px-6 pt-6 pb-5 pr-16">
+        <Eyebrow parts={[t.category, plural(documents.length, "document"), plural(checklist.length, "checklist point")]} />
+        <SheetTitle className="mt-3 text-[24px] leading-[1.3] font-normal tracking-[-0.01em]">{t.title}</SheetTitle>
+        <SheetDescription className="mt-2 text-[14px] text-muted-foreground">
+          Graded by {panel ? "a panel of judges" : "the judge"} against the checklist below. Solved means every point is met and nothing is wrong or made up.
+        </SheetDescription>
+      </div>
+      <div className="flex-1 overflow-y-auto px-6 py-6">
+        <section className="mb-6 bg-lightGrey1 px-4 py-3" aria-label="The request">
+          <div className="label-xs text-muted-foreground">The request</div>
+          <p className="mt-2 text-[14px] leading-relaxed whitespace-pre-wrap">{t.instruction || ""}</p>
+        </section>
+        {documents.length > 0 && (
+          <details className="ev-details mb-6">
+            <summary><Chevron /> {plural(documents.length, "document")} the model read</summary>
+            <div className="mt-3 grid gap-3">
+              {documents.map((d) => (
+                <div key={d.name} className="column-rule pt-2">
+                  <div className="label-mono text-foreground">{d.name}</div>
+                  <pre className="mt-2 max-h-72 overflow-auto font-sans text-[14px] leading-relaxed whitespace-pre-wrap text-body">{d.text}</pre>
+                </div>
+              ))}
+            </div>
+          </details>
+        )}
+        <section className="mb-6" aria-label="Checklist">
+          <div className="label-xs text-muted-foreground">What the judges check</div>
+          <ol className="mt-2 grid gap-px bg-lightGrey2">
+            {checklist.map((c, i) => (
+              <li key={i} className="flex gap-3 bg-background py-2 text-[14px] leading-snug">
+                <span className="num w-6 shrink-0 font-mono text-[12px] text-muted-foreground">{String(i + 1).padStart(2, "0")}</span>
+                <span>{c}</span>
+              </li>
+            ))}
+          </ol>
+        </section>
+        {unsolved && (
+          <div className="bt-notice warning mb-6 block">
+            <span className="label-mono mr-2">No model solved this</span>
+            Check the checklist before blaming the models: a point may ask for something the documents don't settle.
+          </div>
+        )}
+        <div className="grid grid-cols-[minmax(0,1fr)] gap-6">
+          {ranked.flatMap((m) => trialsFor(t.id, m.key).map((r) => (
+            <Answer key={`${m.key}-${r.attempt}`} r={r} m={m} swatch={colors[m.key]} many={(report.run.attempts || 1) > 1} />
+          )))}
+        </div>
+      </div>
+    </>
+  );
+}
+
+function Answer({ r, m, swatch, many }: { r: Trial; m: Model; swatch?: SwatchT; many: boolean }) {
+  const a = r.agent ?? {};
+  const notScored = r.outcome === "invalid";
+  const o = OUTCOME[r.outcome];
+  return (
+    <article className="column-rule">
+      <header className="flex flex-wrap items-center gap-x-4 gap-y-2 pt-3 pb-3">
+        <span className="inline-flex items-center gap-2 text-[16px] font-medium"><Swatch swatch={swatch} size={12} />{m.label}</span>
+        {many && <span className="label-mono text-muted-foreground">Answer {r.attempt}</span>}
+        <Badge variant={o.variant} style={r.outcome === "solved" && swatch ? { background: swatch.fill, color: swatch.ink } : undefined}>{o.label}</Badge>
+        <span className="ml-auto flex flex-wrap gap-x-4 font-mono text-[12px] text-muted-foreground">
+          <span>{usd(a.cost_usd)}</span>
+          <span>{dur(a.seconds)}{a.api_retries ? ` · ${plural(a.api_retries, "retry", "retries")}` : ""}</span>
+          <span>{compact(a.tokens?.input)} in · {compact(a.tokens?.output)} out</span>
+        </span>
+      </header>
+      <dl className="mb-3 grid gap-px bg-lightGrey2">
+        {notScored && (
+          <div className="grid gap-1 bg-background py-2 sm:grid-cols-[9rem_1fr] sm:gap-4">
+            <dt className="label-xs pt-0.5 text-muted-foreground">Why not scored</dt>
+            <dd className="text-[13.5px] leading-snug [overflow-wrap:anywhere]">{r.cause || r.invalid_reason || "unknown"}</dd>
+          </div>
+        )}
+        {r.judge && (
+          <div className="grid gap-1 bg-background py-2 sm:grid-cols-[9rem_1fr] sm:gap-4">
+            <dt className="label-xs pt-0.5 text-muted-foreground">{(r.judge.panel?.length ?? 1) > 1 ? "Judges" : "Judge"}</dt>
+            <dd className="text-[13.5px] leading-snug [overflow-wrap:anywhere]">{r.judge.error ? `Error: ${r.judge.error}` : <Verdicts judge={r.judge} />}</dd>
+          </div>
+        )}
+      </dl>
+      <div className="label-xs mb-2 text-muted-foreground">{notScored && !a.final_message ? "Log" : "The answer"}</div>
+      {a.final_message?.trim()
+        ? <div className="max-h-[520px] overflow-auto bg-lightGrey1 px-4 py-3 text-[14px] leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]">{a.final_message}</div>
+        : <Code text={r.log} diff={false} empty="No answer was kept." />}
+    </article>
   );
 }
 

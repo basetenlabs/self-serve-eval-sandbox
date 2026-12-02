@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -291,6 +292,20 @@ KEY_HEADERS = {"OPENAI_API_KEY": ("Authorization", "Bearer {}"),
                "CLAUDE_CODE_OAUTH_TOKEN": ("Authorization", "Bearer {}")}
 PROVIDER_URLS = {"anthropic": "https://api.anthropic.com", "baseten": BASETEN_URL,
                  "openai": "https://api.openai.com/v1"}
+KEEP_TRANSCRIPTS = os.environ.get("PR_EVAL_KEEP_TRANSCRIPTS", "").strip() == "1"
+ZDR_PROVIDERS = frozenset({"baseten"} | {name.strip().lower() for name in
+                                         os.environ.get("PR_EVAL_ZDR_PROVIDERS", "").split(",") if name.strip()})
+
+
+def company(provider: str, base_url: str = "") -> str:
+    if provider == "anthropic" or not base_url:
+        return provider
+    host = (urllib.parse.urlsplit(base_url).hostname or "").lower()
+    return next((name for name, url in PROVIDER_URLS.items() if urllib.parse.urlsplit(url).hostname == host), host)
+
+
+def no_store(base_url: str) -> dict:
+    return {"store": False} if company("openai", base_url) == "openai" else {}
 
 
 def placeholder() -> str:

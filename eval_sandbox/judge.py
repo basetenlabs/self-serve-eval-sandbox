@@ -210,8 +210,12 @@ def grade(panel: Panel, task: Task, agent_patch: str, tests: dict, test_output: 
         user = evidence(task, agent_patch, tests, test_output)
     except OSError as exc:
         return {**record, "error": f"can't read the merged change: {exc}"}
+    return decide(panel, user, record)
+
+
+def decide(panel: Panel, user: str, record: dict, system: str = SYSTEM, chair_prompt: str = CHAIR) -> dict:
     with ThreadPoolExecutor(len(panel.judges)) as pool:
-        votes = list(pool.map(lambda j: {"label": j.name, "model": j.model, "effort": j.effort, **ask(j, SYSTEM, user)},
+        votes = list(pool.map(lambda j: {"label": j.name, "model": j.model, "effort": j.effort, **ask(j, system, user)},
                               panel.judges))
     record["panel"] = votes
     answered = [v for v in votes if not v.get("error")]
@@ -221,7 +225,7 @@ def grade(panel: Panel, task: Task, agent_patch: str, tests: dict, test_output: 
         return {**record, **together(answered)}
     reviews = "\n".join(review(v) for v in votes)
     chair = {"label": panel.chair.name, "model": panel.chair.model, "effort": panel.chair.effort,
-             **ask(panel.chair, CHAIR, f"{user}\n\n## The judges' reviews\n\n{reviews}")}
+             **ask(panel.chair, chair_prompt, f"{user}\n\n## The judges' reviews\n\n{reviews}")}
     record["chair"] = chair
     if not chair.get("error"):
         return {**record, **answer(chair)}
@@ -229,6 +233,11 @@ def grade(panel: Panel, task: Task, agent_patch: str, tests: dict, test_output: 
     if len(answered) == len(votes) and len(agreed) == 1:  # a unanimous panel stands without its chair
         return {**record, **together(answered)}
     return {**record, "error": f"{chair['label']} (chair): {chair['error']}"}
+
+
+def paid(verdict: dict) -> list[dict]:
+    return [vote for vote in [*(verdict.get("panel") or []), *([verdict["chair"]] if verdict.get("chair") else [])]
+            if vote.get("cost_usd") is not None or vote.get("input_tokens") is not None]
 
 
 def review(vote: dict) -> str:
@@ -317,7 +326,7 @@ def ask_chat(judge: Judge, system: str, user: str) -> dict:
     """Any OpenAI-compatible Chat Completions endpoint."""
     if not judge.api_key:
         return {"error": f"{judge.api_key_env} is not set"}
-    body = json.dumps({"model": judge.model, **({"response_format": {"type": "json_object"}} if judge.json_mode else {}),
+    body = json.dumps({"model": judge.model, **config.no_store(judge.base_url), **({"response_format": {"type": "json_object"}} if judge.json_mode else {}),
                        **({"reasoning_effort": judge.effort} if judge.effort else {}),
                        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}).encode()
     request = urllib.request.Request(f"{judge.base_url}/chat/completions", data=body, headers={

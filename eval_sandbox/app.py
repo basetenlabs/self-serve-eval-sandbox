@@ -22,11 +22,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import causes, commands, config, meter, pipeline, report, runner, runtime, slots, tasks, trace
+from . import causes, commands, config, knowledge, meter, pipeline, report, runner, runtime, slots, tasks, trace
 from .pipeline import alive, borrowed, expected_tries, repo_of
 from .rundir import ACCESS, OVER_LIMIT, SPEND_LEDGER, read_json
 
 PAGE = Path(__file__).with_name("app.html")
+SITES = {"coding": "Self-Serve Model Eval Sandbox", "knowledge": "Knowledge Work Model Eval"}
 REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 RUN_ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*")  # never "." or ".."
 # The only files under jobs/ the page serves: each run's report. Transcripts, logs and
@@ -41,6 +42,7 @@ FONT_FILE = re.compile(r"/fonts/(BeausiteClassic-(?:350|400|500)\.woff2)")
 MAX_LIMIT = 50
 PICK_COUNT, MAX_PICK_COUNT = 30, 90  # latest merges the picker lists at first, and at most
 QUICK_CONCURRENCY = 20  # quick-sample attempts at once; with three models, the rest start as the first end
+KNOWLEDGE_CONCURRENCY = 12
 # The sign-in server in front of the hosted page (@blaxel/sign-in) names who is asking in USER_HEADER, after
 # dropping any value the browser sent itself; locally there is no sign-in and no header, and the `gh` login
 # reads everything. Hosted (see hosted()), the page runs public repositories only and nobody signs in with
@@ -64,6 +66,7 @@ SPEND_WINDOW = timedelta(days=1)
 # What a run's try with a model no earlier run priced counts toward those limits: this, or the dearest
 # try any model has cost so far if that's more. Guessing low would let an unpriced model run past them.
 UNKNOWN_ATTEMPT_COST = 5.0
+UNKNOWN_ANSWER_COST = 0.25
 # What one judge's answer with no price counts: well over any measured so far (about $0.05 to $0.15).
 UNKNOWN_JUDGE_COST = 0.25
 SPEND_CHECK_SECONDS = 30  # how often the hosted page stops runs going once their owner or the page is over
@@ -113,10 +116,14 @@ def run_permission(access: dict, user: str | None, admin: bool) -> str | None:
 
 
 class App:
-    def __init__(self, jobs_dir: Path, models_config: Path = config.DEFAULT_MODELS):
+    def __init__(self, jobs_dir: Path, models_config: Path = config.DEFAULT_MODELS, site: str = "coding"):
+        if site not in SITES:
+            raise ValueError(f"site is one of {', '.join(SITES)}, not {site!r}")
         self.jobs_dir = jobs_dir
+        self.site = site
         self.models_config = models_config
         self.children: dict[str, subprocess.Popen] = {}  # runs started here, so finished ones are reaped
+        self.kinds: dict[str, str] = {}
         self.lock = threading.RLock()  # one start or resume at a time, so two tabs can't start two runs
         self.checked: tuple[float, dict] = (0.0, {})
         self.checking = threading.Lock()  # one refresh of the remote checks at a time
@@ -158,8 +165,10 @@ class App:
         models = [{"key": m.key, "label": m.label, "kind": m.kind, "provider": m.provider, "maker": m.maker, "model": m.model,
                    "missing": config.missing_credential(m), "default": m.key in pipeline.DEFAULT_MODELS,
                    **estimates.get(m.key, {})} for m in catalog.values()]
-        return {"checks": self.checks(), "models": models, "runs": runs,
+        return {"site": self.site, "checks": self.checks(), "models": models, "runs": runs,
                 "quick": quick_sample(), "tries": pipeline.DEFAULT_TRIES,
+                "knowledge": {**knowledge.summary(), "estimates": self.knowledge_estimates(runs)}
+                if self.site == "knowledge" else None,
                 # The LLM judges switch: who would review a run started now, as `pr-eval run` would pick them.
                 "judges": pipeline.judges_offer(panel, hosted=hosted(), measured=judging),
                 "max_limit": MAX_LIMIT,
@@ -171,12 +180,25 @@ class App:
                 "github": {"hosted": hosted(), "public": bool(PAGE_GITHUB_TOKEN)},
                 # Hosted, where people open the page; one opened at another address (its old preview) goes there.
                 "origin": APP_ORIGIN if hosted() else None,
-                "favorites": self.favorites(user), "admin": admin}
+                "favorites": self.favorites(user), "admin": admin,
+                "retention": self.retention(catalog, panel)}
+
+    @staticmethod
+    def retention(catalog: dict, judge: config.Panel | None) -> dict:
+        judges = {j.name: config.company(j.provider, j.base_url)
+                  for j in ([*judge.judges, *([judge.chair] if judge.chair else [])] if judge else [])}
+        called = {config.company(m.provider) for m in catalog.values()} | set(judges.values())
+        return {"providers": sorted(called), "zdr": sorted(called & config.ZDR_PROVIDERS),
+                "judges_outside": [name for name, company in judges.items() if company not in config.ZDR_PROVIDERS],
+                "transcripts": config.KEEP_TRANSCRIPTS}
 
     def everyone(self) -> list[tuple[Path, dict]]:
         """Every run, whoever may see it, but the deploy's smoke tests (hosted/deploy.py): no one's to see or limit."""
         return [(d, r) for d in self.jobs_dir.iterdir() if d.is_dir() and not read_json(d / ACCESS).get("smoke")
-                and (r := self.describe(d))] if self.jobs_dir.is_dir() else []
+                and (r := self.describe(d)) and self.ours(r)] if self.jobs_dir.is_dir() else []
+
+    def ours(self, run: dict) -> bool:
+        return (run.get("kind") == "knowledge") == (self.site == "knowledge")
 
     def limits(self, everyone: list[tuple[Path, dict]], runs: list[dict], user: str | None) -> dict:
         """`blocked`: why this person can't start a run now, if they can't. `spend`: what their runs
@@ -274,20 +296,22 @@ class App:
         return {**cached}
 
     def check(self) -> dict:
+        coding = self.site == "coding"
         problem = None
         image = False
         try:
-            runtime.check_connection()
-            image = runtime.image_exists(runner.DEFAULT_IMAGE)
+            if coding:
+                runtime.check_connection()
+                image = runtime.image_exists(runner.DEFAULT_IMAGE)
         except RuntimeError as exc:
             problem = str(exc)
-        gh = not hosted() and bool(shutil.which("gh")) \
+        gh = coding and not hosted() and bool(shutil.which("gh")) \
             and subprocess.run(["gh", "auth", "status"], capture_output=True).returncode == 0
         try:
             gh_login = tasks.gh("user").get("login") if gh else None
         except (RuntimeError, SystemExit, subprocess.SubprocessError):
             gh_login = None
-        checked = {"sandboxes": problem is None, "sandboxes_problem": problem,
+        checked = {"sandboxes": coding and problem is None, "sandboxes_problem": problem,
                    "gh": gh, "gh_login": gh_login, "image": image}
         self.checked = (time.monotonic(), checked)
         return checked
@@ -300,6 +324,7 @@ class App:
                 return None
             starting = child.poll() is None
             return {"id": job_dir.name, "title": job_dir.name, "models": [], "started": None, "tasks": 0,
+                    "kind": self.kinds.get(job_dir.name),
                     "active_at": pipeline.now(), "phase": "collecting" if starting else "failed",
                     "detail": "Starting" if starting else "The run stopped before it began; see its log.",
                     "note": None, "progress": {"done": 0, "total": 0}, "checking": {"done": 0, "total": 0},
@@ -332,7 +357,9 @@ class App:
         request = meta.get("request") or {}
         repos = sorted({repo_of(t) for t in run_tasks})
         sample = {f"{r.replace('/', '__')}-{n}" for r, prs in tasks.sample().items() for n in prs}
-        if named := list(dict.fromkeys([*(request.get("repos") or []), *(request.get("pulls") or {})])):
+        if request.get("knowledge"):
+            title = "Knowledge work"
+        elif named := list(dict.fromkeys([*(request.get("repos") or []), *(request.get("pulls") or {})])):
             title = ", ".join(named)
         elif request.get("quick"):
             title = "Quick sample"
@@ -348,7 +375,8 @@ class App:
                                   ("pass_at_1", "solved", "tasks_solved", "valid", "cost_per_solved", "invalid")}
                        for m in data["models"] if m["key"] in data["summary"]}
         # Resume runs these again; on an escalation run, only a lost attempt no model above it can make up for.
-        lost = lost_rungs if ladder else sum(map(runner.lost, data.get("trials") or []))
+        lost_to = knowledge.lost if meta.get("kind") == "knowledge" else runner.lost
+        lost = lost_rungs if ladder else sum(map(lost_to, data.get("trials") or []))
         candidates = meta.get("candidates") or []
         tasks_dir = Path(meta.get("tasks_dir") or tasks.DEFAULT_TASKS)
         hints = meta.get("left_out_hints") or {}
@@ -357,6 +385,7 @@ class App:
             "active_at": max(last),  # ISO times in UTC sort as text
             "models": [{"key": m["key"], "label": m["label"], "kind": m.get("kind"), "model": m.get("model")} for m in models],
             "phase": phase, "detail": detail, "note": meta.get("note"), "judged": bool(meta.get("judge")),
+            "kind": meta.get("kind"),
             "step": status.get("step") if phase == "collecting" else None, "commands": meta.get("commands") or {},
             "progress": {"done": done, "total": total},
             "checking": {"done": sum((tasks_dir / c / "validation" / "result.json").is_file() for c in candidates),
@@ -367,7 +396,7 @@ class App:
             "summary": summary, "report": f"{job_dir.name}/report.html" if (job_dir / "report.html").is_file() else None,
             "cost": sum(s.get("cost_usd") or 0 for s in (data.get("summary") or {}).values()),  # so far, while it goes
             "log": report.tail(log, 15) if phase in ("failed", "stopped") else None, "lost": lost,
-            "resumable": (phase in ("stopped", "failed") or (phase == "done" and lost > 0)) and meta.get("backend") == "baseten"
+            "resumable": (phase in ("stopped", "failed") or (phase == "done" and lost > 0)) and meta.get("backend") in ("baseten", "api")
                          and bool(meta.get("request") or run_tasks),
             "again": again(meta),
             **({"ladder": ladder} if ladder else {}),
@@ -388,8 +417,12 @@ class App:
         ladder, tries = (meta.get("escalation") or {}).get("ladder"), meta.get("tries", 1)
         rows, sandboxes = [], 0
         reported = None
+        written = report.knowledge_tasks(meta) if meta.get("kind") == "knowledge" else {}
         for task_id in meta.get("candidates") or meta.get("tasks") or []:
-            info = self.task(tasks_dir / task_id)
+            if w := written.get(task_id):
+                info = {"repo": "", "pr": "", "title": w["title"], "language": w["category"]}
+            else:
+                info = self.task(tasks_dir / task_id)
             if not info["title"]:  # a private repository's task folder goes when its run ends; its report keeps it
                 if reported is None:
                     reported = {t["id"]: t for t in report.earlier_tasks(job_dir / "report.json")}
@@ -419,7 +452,8 @@ class App:
                     elif task_id in left:
                         cells.append({"model": key, "attempt": attempt, "stage": "left-out"})
                     elif (live := read_json(trial / "stage.json")) and active:
-                        sandboxes += SANDBOXES.get(live["stage"], 0) if task_id in kept else 1
+                        if not written:
+                            sandboxes += SANDBOXES.get(live["stage"], 0) if task_id in kept else 1
                         cells.append({"model": key, "attempt": attempt, **live})
                     elif solved:  # a cheaper model solved it: this one never runs
                         cells.append({"model": key, "attempt": attempt, "stage": "not-needed"})
@@ -458,6 +492,16 @@ class App:
         """estimates(), and what one answer of each judge model cost in the most recent run it answered in,
         from one read of each report."""
         return pipeline.measured([self.jobs_dir / run["id"] for run in runs])  # newest first
+
+    def knowledge_estimates(self, runs: list[dict]) -> dict[str, dict]:
+        found: dict[str, dict] = {}
+        for run in runs:
+            if run.get("kind") != "knowledge":
+                continue
+            for key, s in (read_json(self.jobs_dir / run["id"] / "report.json").get("summary") or {}).items():
+                if s.get("valid") and s.get("cost_per_attempt") is not None:
+                    found.setdefault(key, {"cost_per_attempt": s["cost_per_attempt"], "seconds_per_attempt": s["median_seconds"]})
+        return found
 
     def repo_info(self, text: str, user: str | None = None) -> dict:
         repo = parse_repo(text)
@@ -521,6 +565,8 @@ class App:
         if not (RUN_ID.fullmatch(run_id) and RUN_ID.fullmatch(trial) and path.is_dir()
                 and self.permission(self.jobs_dir / run_id, user)):
             return {"error": "No such attempt."}
+        if not config.KEEP_TRANSCRIPTS and (path / "result.json").is_file():
+            return {"error": "No trace: this page keeps no transcripts once an attempt is graded (zero data retention)."}
         return trace.load(path) or {"error": "This attempt has no trace: its agent hasn't finished, or never ran."}
 
     # ---------- what the page does ----------
@@ -533,6 +579,11 @@ class App:
         state = self.state(user=user)
         if state.get("blocked"):
             return {"error": state["blocked"]}
+        if bool(form.get("knowledge")) != (self.site == "knowledge"):
+            return {"error": "This page runs knowledge-work tasks only." if self.site == "knowledge"
+                    else "Knowledge-work runs start on the knowledge-work page."}
+        if form.get("knowledge"):
+            return self._start_knowledge(form, user, state)
         checks = state["checks"]
         if not checks["sandboxes"]:
             return {"error": checks["sandboxes_problem"]}
@@ -583,11 +634,7 @@ class App:
         scope = quick_scope() if quick else ",".join(sorted(claim))
         if problem := self.taken(claim) or self.over_budget(state, keys, count, scope, user, judged=judged):
             return {"error": problem}
-        run_id = named = f"{repos[0].split('/')[-1] if repos else 'quick'}-{datetime.now():%Y%m%d-%H%M%S}"
-        for n in range(2, 100):  # two people may start the same kind of run in the same second
-            if not (self.jobs_dir / run_id).exists():
-                break
-            run_id = f"{named}-{n}"
+        run_id = self.fresh_id(repos[0].split('/')[-1] if repos else 'quick')
         argv = [f"{name}#{n}" for name, numbers in pulls.items() for n in numbers] or ([repo] if repo else [])
         argv += ["--quick", "--concurrency", str(QUICK_CONCURRENCY)] if quick else [] if pulls else ["--limit", str(limit)]
         argv += ["--models", ",".join(keys), "--name", run_id]
@@ -604,6 +651,43 @@ class App:
         self.claims[run_id] = claim
         self.spawn(run_id, argv)
         return {"id": run_id}
+
+    def _start_knowledge(self, form: dict, user: str | None, state: dict) -> dict:
+        keys = list(dict.fromkeys(k for k in form.get("models") or [] if isinstance(k, str)))
+        if not keys:
+            return {"error": "Choose at least one model."}
+        try:
+            pipeline.preflight(keys, "none", self.models_config)
+        except SystemExit as exc:
+            return {"error": str(exc.code)}
+        judges = state.get("judges") or {}
+        if not judges.get("on"):
+            return {"error": " ".join(["The judges grade every knowledge-work answer, and none can run here.",
+                                       *([judges["note"]] if judges.get("note") else [])])}
+        if not (count := state["knowledge"]["tasks"]):
+            return {"error": "The knowledge-work tasks file has no tasks."}
+        if problem := self.over_budget(state, keys, count, "knowledge", user, judged=True):
+            return {"error": problem}
+        run_id = self.fresh_id("knowledge")
+        if user:
+            (self.jobs_dir / run_id).mkdir(parents=True, exist_ok=True)
+            limited = SPEND_TOTAL or SPEND_PER_PERSON
+            (self.jobs_dir / run_id / ACCESS).write_text(json.dumps(
+                {"owner": user, "private": False,
+                 **({"estimate": round(self.cost_of(state, keys, count, "knowledge", judged=True), 2)} if limited else {})}))
+        self.claims[run_id] = set()
+        self.kinds[run_id] = "knowledge"
+        self.spawn(run_id, ["--knowledge", "--models", ",".join(keys), "--name", run_id,
+                            "--concurrency", str(KNOWLEDGE_CONCURRENCY)])
+        return {"id": run_id}
+
+    def fresh_id(self, named: str) -> str:
+        run_id = named = f"{named}-{datetime.now():%Y%m%d-%H%M%S}"
+        for n in range(2, 100):  # two people may start the same kind of run in the same second
+            if not (self.jobs_dir / run_id).exists():
+                break
+            run_id = f"{named}-{n}"
+        return run_id
 
     def taken(self, claim: set[str] | None, resuming: str | None = None) -> str | None:
         """Why a run on these repositories (None: the quick sample) can't start beside the runs going:
@@ -626,6 +710,8 @@ class App:
         if not meta:
             return self.claims.get(job_dir.name, set())
         request = meta.get("request") or {}
+        if request.get("knowledge"):
+            return set()
         if request.get("quick"):
             return None
         named = [*(request.get("repos") or []), *(request.get("pulls") or {})]
@@ -641,17 +727,18 @@ class App:
         if not (SPEND_TOTAL or (SPEND_PER_PERSON and user)):
             return None
         cost = App.cost_of(state, keys, count, scope, tries, judged)
+        fewer = "models" if scope == "knowledge" else "pull requests or models"
         mine = state.get("spend")
         # Runs going are expected to spend more yet: what each was estimated to cost when it started, less what it
         # has spent since. Several runs at once must not add up past a limit before any of them has paid.
         if mine and cost > (left := mine["cap"] - mine["spent"] - mine.get("reserved", 0.0)):
             going = ", counting what your runs going are expected to spend" if mine.get("reserved") else ""
             return (f"This run would cost about {usd(cost)}, and you have {usd(max(0, left))} "
-                    f"left of your {usd(mine['cap'])} for the last 24 hours{going}. Choose fewer pull requests or models.")
+                    f"left of your {usd(mine['cap'])} for the last 24 hours{going}. Choose fewer {fewer}.")
         if SPEND_TOTAL and cost > (left := SPEND_TOTAL - state["spent_total"] - state.get("reserved_total", 0.0)):
             going = ", counting what the runs going are expected to spend" if state.get("reserved_total") else ""
             return (f"This run would cost about {usd(cost)}, and this page has {usd(max(0, left))} "
-                    f"left of its {usd(SPEND_TOTAL)} for the last 24 hours{going}. Choose fewer pull requests or models.")
+                    f"left of its {usd(SPEND_TOTAL)} for the last 24 hours{going}. Choose fewer {fewer}.")
         return None
 
     @staticmethod
@@ -659,13 +746,19 @@ class App:
                 judged: bool = False) -> float:
         """What a run of `count` pull requests with these models is expected to cost, as over_budget counts it,
         with the judges' review of each attempt when `judged`."""
-        known = {m["key"]: m for m in state["models"]}
-        seen = [each["cost_per_try"] for m in state["models"]
-                for each in [m, *(m.get("by_scope") or {}).values()] if each.get("cost_per_try") is not None]
-        unknown = max([UNKNOWN_ATTEMPT_COST, *seen]) * tries
-        found = [(known.get(key, {}).get("by_scope") or {}).get(scope) or known.get(key, {}) for key in dict.fromkeys(keys)]
-        estimate = [None if each.get("cost_per_try") is None else
-                    each["cost_per_try"] * expected_tries(each.get("solve_rate"), tries) for each in found]
+        if scope == "knowledge":
+            prices = (state.get("knowledge") or {}).get("estimates") or {}
+            unknown = max([UNKNOWN_ANSWER_COST, *(p["cost_per_attempt"] for p in prices.values())])
+            found = [prices.get(key) or {} for key in dict.fromkeys(keys)]
+            estimate = [each.get("cost_per_attempt") for each in found]
+        else:
+            known = {m["key"]: m for m in state["models"]}
+            seen = [each["cost_per_try"] for m in state["models"]
+                    for each in [m, *(m.get("by_scope") or {}).values()] if each.get("cost_per_try") is not None]
+            unknown = max([UNKNOWN_ATTEMPT_COST, *seen]) * tries
+            found = [(known.get(key, {}).get("by_scope") or {}).get(scope) or known.get(key, {}) for key in dict.fromkeys(keys)]
+            estimate = [None if each.get("cost_per_try") is None else
+                        each["cost_per_try"] * expected_tries(each.get("solve_rate"), tries) for each in found]
         cost = sum(unknown if each is None else each for each in estimate) * count
         if judged:  # the judges' review of each attempt
             cost += (state.get("judges") or {}).get("cost_per_attempt", 0) * count * len(found)
@@ -708,6 +801,7 @@ class App:
         state = self.state(user=user)
         if blocked := state["blocked"] or self.taken(self.repos_of(self.jobs_dir / run_id), run_id):
             return {"error": blocked}
+        knowledge_run = run.get("kind") == "knowledge"
         quick = self.repos_of(self.jobs_dir / run_id) is None
         # What it has left to run must fit what's left of the limits, as a new run's would.
         keys = [m["key"] for m in run["models"]]
@@ -715,7 +809,7 @@ class App:
         # Attempts stopped between tries count too: they run again from their next try.
         again = sum(runner.tries_left(read_json(p), tries) for p in (self.jobs_dir / run_id / "trials").glob("*/result.json"))
         left = run["progress"]["total"] - run["progress"]["done"] + run["lost"] + again
-        scope = quick_scope() if quick else ",".join(sorted(self.repos_of(self.jobs_dir / run_id)))
+        scope = "knowledge" if knowledge_run else quick_scope() if quick else ",".join(sorted(self.repos_of(self.jobs_dir / run_id)))
         judged = bool(read_json(self.jobs_dir / run_id / "run.json").get("judge"))  # it resumes with its own
         if keys and left > 0 and (problem := self.over_budget(state, keys, -(-left // len(keys)), scope, user, tries,
                                                               judged)):
@@ -725,7 +819,7 @@ class App:
             paid = ledger_cost(self.jobs_dir / run_id / SPEND_LEDGER, "", self.unpriced(self.everyone()))
             access["estimate"] = round(paid + self.cost_of(state, keys, -(-max(left, 0) // len(keys)), scope, tries, judged), 2)
             (self.jobs_dir / run_id / ACCESS).write_text(json.dumps(access))
-        if hosted() and not PAGE_GITHUB_TOKEN and not (quick and quick_collected()):
+        if not knowledge_run and hosted() and not PAGE_GITHUB_TOKEN and not (quick and quick_collected()):
             return {"error": NO_PAGE_TOKEN}
         if hosted() and read_json(self.jobs_dir / run_id / ACCESS).get("private"):
             return {"error": "This run is on a private repository, and this page runs public repositories only now."}
@@ -736,7 +830,8 @@ class App:
     def manageable_run(self, run_id: str, user: str | None = None) -> dict | None:
         path = self.jobs_dir / run_id
         if RUN_ID.fullmatch(run_id) and path.is_dir() and self.permission(path, user) == "manage":
-            return self.describe(path)
+            run = self.describe(path)
+            return run if run and self.ours(run) else None
         return None
 
     def permission(self, job_dir: Path, user: str | None) -> str | None:
@@ -905,6 +1000,8 @@ def again(meta: dict) -> dict | None:
     models = list(dict.fromkeys(pipeline.RETIRED.get(m["key"], m["key"]) for m in meta.get("models") or []))
     judges = bool(meta.get("judge"))  # the LLM judges switch as the run had it
     escalate = {"escalate": True} if meta.get("escalation") else {}  # and the cheapest model first, if it went so
+    if request.get("knowledge"):
+        return {"knowledge": True, "models": models}
     if request.get("quick"):
         return {"quick": True, "models": models, "judges": judges, **escalate}
     pulls: dict[str, list[int]] = {}
@@ -961,7 +1058,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if not self.same_origin():
             return self.send_error(403)
         if url.path in ("/", "/index.html"):
-            return self.send_body(self.with_fonts(PAGE.read_bytes()), "text/html; charset=utf-8")
+            return self.send_body(self.with_fonts(self.with_site(PAGE.read_bytes())), "text/html; charset=utf-8")
         if (font := FONT_FILE.fullmatch(url.path)) and self.user() and (FONTS / font[1]).is_file():
             return self.send_body((FONTS / font[1]).read_bytes(), "font/woff2")
         query = {k: v[0] for k, v in parse_qs(url.query).items()}
@@ -1007,6 +1104,13 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if path == "/api/favorites":
             return self.send_json(self.app.favorite(body, user))
         return self.send_error(404)
+
+    def with_site(self, html: bytes) -> bytes:
+        if self.app.site == "coding":
+            return html
+        title = f"<title>{SITES[self.app.site]} · Baseten</title>".encode()
+        html = re.sub(rb"<title>[^<]*</title>", title, html, count=1)
+        return re.sub(rb"<html\b", f'<html data-site="{self.app.site}"'.encode(), html, count=1)
 
     def with_fonts(self, html: bytes) -> bytes:
         """The page with Beausite's faces declared, for a signed-in person on the hosted page when the files are there."""
@@ -1058,9 +1162,9 @@ def watch_spending(page: App) -> None:
         time.sleep(SPEND_CHECK_SECONDS)
 
 
-def serve(jobs_dir: Path, port: int, open_browser: bool = True) -> None:
+def serve(jobs_dir: Path, port: int, open_browser: bool = True, site: str = "coding") -> None:
     jobs_dir.mkdir(parents=True, exist_ok=True)
-    page = App(jobs_dir)
+    page = App(jobs_dir, site=site)
     # Check the sandboxes and GitHub while the server starts, so the first visit doesn't wait.
     threading.Thread(target=page.checks, daemon=True).start()
     # Delete the private clones and task folders left by runs whose process died, such as when the page last
@@ -1072,7 +1176,7 @@ def serve(jobs_dir: Path, port: int, open_browser: bool = True) -> None:
     handler = type("BoundHandler", (Handler,), {"app": page})
     server = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
     url = f"http://127.0.0.1:{port}/"
-    print(f"pr-eval at {url} (Ctrl-C to stop the page; runs keep going)")
+    print(f"pr-eval at {url}: the {site} page (Ctrl-C to stop the page; runs keep going)")
     if open_browser:
         webbrowser.open(url)
     try:

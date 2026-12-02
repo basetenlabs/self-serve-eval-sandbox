@@ -1,5 +1,8 @@
 // Who may sign in to the hosted eval page and how its sign-in page reads.
 
+const knowledge = process.env.PR_EVAL_SITE === 'knowledge'
+export const shortName = knowledge ? 'Knowledge Work Eval' : 'Eval Sandbox'
+
 /** @type {import('@blaxel/sign-in/types').SiteConfig} */
 export default {
   // Blaxel accounts with a verified email that data/access.json allows: its admins, single invited
@@ -8,15 +11,17 @@ export default {
   // in AUTH_ACCESS_FILE instead, so the path, and with it every session, stays the same across releases.
   access: { file: '../data/access.json' },
   brand: {
-    name: 'Self-Serve Model Eval Sandbox',
-    askForAccess: 'Ask an Eval Sandbox admin to add you.',
+    name: knowledge ? 'Knowledge Work Model Eval' : 'Self-Serve Model Eval Sandbox',
+    askForAccess: `Ask ${knowledge ? 'a' : 'an'} ${shortName} admin to add you.`,
     company: 'Baseten',
-    tagline: 'Run coding models on real pull requests and compare what they solve and what it costs.',
+    tagline: knowledge
+      ? 'Give open models and a closed model the same everyday requests and compare what they get right and what it costs.'
+      : 'Run coding models on real pull requests and compare what they solve and what it costs.',
     // The /baseten-design skill's assets/logo files, unchanged: /auth/brand/logo-light, /logo-dark and /mark serve them.
     logo: { light: 'brand/baseten-logo.svg', dark: 'brand/baseten-logo-white.svg' },
     mark: 'brand/favicon.png',
     // Link previews (Slack, X, iMessage): 2400 x 1260 (1200 x 630 at 2x), public, since crawlers never sign in.
-    card: 'card.png',
+    card: knowledge ? 'card-knowledge.png' : 'card.png',
   },
   security: {
     // The page's writes are JSON from this origin, which the page checks again; it sends no CSRF token.

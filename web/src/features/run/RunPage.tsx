@@ -13,6 +13,7 @@ import { plural, when } from "@/lib/format";
 import { href, type Route } from "@/lib/hooks";
 import { escalationHeadline, inLadder, labelsOf } from "@/lib/escalation";
 import { ordered, palette } from "@/lib/models";
+import { isKnowledge } from "@/lib/kind";
 import { pipeline } from "@/lib/stages";
 import { takeaway } from "@/lib/stats";
 import type { AppState, Run } from "@/lib/types";
@@ -55,9 +56,12 @@ export function RunPage({ id, tab, task, state, go, hurry }: {
   // Cheapest model first: what the cheapest solved, how many the ones above it took, and what that saved.
   const climbed = report?.trials.length && report.escalation ? escalationHeadline(report.escalation, labelsOf(report.models)) : null;
   const lines = climbed ?? (t?.verdict ? { head: t.verdict.head, cost: t.verdict.cost } : null);
-  const sentence = lines
-    ? <>{lines.head}{lines.cost && <span className="mt-2 block text-[16px] text-body">{lines.cost}</span>}</>
-    : t?.sentence ?? null;
+  const sentence = t && isKnowledge(report?.run)
+    ? <>{t.headline}{t.subline && <span className="mt-2 block text-[16px] text-body">
+      {t.subline.split(/(?<=\.)\s+/).map((s, i) => <span key={i} className="mr-[0.3em] inline-block">{s}</span>)}</span>}</>
+    : lines
+      ? <>{lines.head}{lines.cost && <span className="mt-2 block text-[16px] text-body">{lines.cost}</span>}</>
+      : t?.sentence ?? null;
   const board = <TabsTrigger value="board">{active ? "Live" : "Board"}</TabsTrigger>;
   const results = <TabsTrigger value="results" disabled={!run.report}>Results</TabsTrigger>;
   return (
@@ -106,7 +110,7 @@ function RunHeader({ run, state, sentence, hurry, go }: {
   };
   const resume = async () => {
     const res = await post(`/api/runs/${encodeURIComponent(run.id)}/resume`);
-    setMessage(res.error ? { tone: "error", text: `Couldn't resume. ${res.error}` } : { tone: "success", text: "Resumed: unfinished attempts run again." });
+    setMessage(res.error ? { tone: "error", text: `Couldn't resume. ${res.error}` } : { tone: "success", text: `Resumed: unfinished ${isKnowledge(run) ? "answers" : "attempts"} run again.` });
     hurry();
   };
   const again = () => {
@@ -116,6 +120,7 @@ function RunHeader({ run, state, sentence, hurry, go }: {
   };
   const vs = run.ladder?.length ? `Cheapest first: ${inLadder(run.models, run.ladder).map((m) => m.label).join(" → ")}`
     : ordered(run.models).map((m) => m.label).join(" vs ");
+  const knowledge = isKnowledge(run);
   const reportUrl = run.report ? `/${run.report.replace(/^\//, "")}` : null;
   return (
     <header>
@@ -124,7 +129,8 @@ function RunHeader({ run, state, sentence, hurry, go }: {
       </a>
       <div className="mt-6 flex flex-col gap-6 lg:flex-row lg:items-start lg:justify-between lg:gap-10">
         <div className="min-w-0 max-w-[860px] lg:flex-1">
-          <Eyebrow parts={[run.tasks ? plural(run.tasks, "PR") : null, vs, run.judged === false ? "Hidden tests only" : "Hidden tests + judges", when(run.started), run.owner ? `By ${run.owner}` : null]} />
+          <Eyebrow parts={[run.tasks ? plural(run.tasks, knowledge ? "task" : "PR") : null, vs,
+            knowledge ? "Judges vs checklist" : run.judged === false ? "Hidden tests only" : "Hidden tests + judges", when(run.started), run.owner ? `By ${run.owner}` : null]} />
           <div className="mt-4 flex flex-wrap items-center gap-3">
             <h1 className="ev-title">{run.title}</h1>
             <PhaseBadge phase={run.phase} step={run.step} className="mt-1" />
@@ -143,7 +149,8 @@ function RunHeader({ run, state, sentence, hurry, go }: {
           {active && !run.read_only && (
             <Confirm
               title="Stop this run?"
-              description="Attempts in progress end and their sandboxes are deleted. Finished results stay, and Resume picks up where it left off."
+              description={knowledge ? "Answers in progress end. Finished answers stay, and Resume picks up where it left off."
+                : "Attempts in progress end and their sandboxes are deleted. Finished results stay, and Resume picks up where it left off."}
               action="Stop run"
               cancel="Keep running"
               onConfirm={stop}
@@ -154,7 +161,7 @@ function RunHeader({ run, state, sentence, hurry, go }: {
             <Button variant="outline" onClick={resume} disabled={!!state.blocked}>Resume</Button>
           )}
           {!active && run.again && (
-            <Tip content="A new run on the same pull requests and models. Add a model before you start.">
+            <Tip content={`A new run on the same ${knowledge ? "tasks" : "pull requests"} and models. Add a model before you start.`}>
               <Button variant="outline" onClick={again}>Run again</Button>
             </Tip>
           )}
@@ -174,8 +181,13 @@ function RunHeader({ run, state, sentence, hurry, go }: {
 function now(run: Run): string {
   const step = pipeline(run).find((s) => s.state === "now")?.key;
   const { done, total } = run.progress;
-  const sofar = total ? ` ${done} of ${total} attempts finished.` : "";
+  const sofar = total ? ` ${done} of ${total} ${isKnowledge(run) ? "answers" : "attempts"} finished.` : "";
   if (run.step === "commands" && run.detail) return run.detail.replace(/\.?$/, ".");
+  if (isKnowledge(run)) {
+    if (step === "find") return "Loading the tasks and their documents.";
+    if (step === "code") return `Models answering, one API call each.${sofar}`;
+    if (step === "grade") return `The judges are grading each answer against its checklist.${sofar}`;
+  }
   if (step === "find") return "Finding merged pull requests that came with tests.";
   if (step === "check") return "Checking that each pull request's tests fail before the fix and pass after.";
   if (step === "code") return `Models coding, each attempt in its own sandbox.${sofar}`;
@@ -186,9 +198,10 @@ function now(run: Run): string {
 /** Why a run stopped, what was left out and the log's tail when something broke. */
 function RunNotes({ run }: { run: Run }) {
   const p = run.progress, k = run.checking;
+  const knowledge = isKnowledge(run), unit = knowledge ? "answer" : "attempt";
   let line: string | null = null;
-  if (run.phase === "stopped") line = `Stopped${p.total ? ` with ${p.done} of ${p.total} attempts finished` : ""}.${run.read_only ? "" : " Resume to carry on where it left off."}`;
-  else if (run.phase === "done" && run.resumable) line = `${plural(run.lost, "attempt")} ${run.lost === 1 ? "was" : "were"} lost to sandbox, setup or provider problems, not the models.${run.read_only ? "" : ` Resume runs ${run.lost === 1 ? "it" : "them"} again.`}`;
+  if (run.phase === "stopped") line = `Stopped${p.total ? ` with ${p.done} of ${p.total} ${unit}s finished` : ""}.${run.read_only ? "" : " Resume to carry on where it left off."}`;
+  else if (run.phase === "done" && run.resumable) line = `${plural(run.lost, unit)} ${run.lost === 1 ? "was" : "were"} lost to ${knowledge ? "provider or judge" : "sandbox, setup or provider"} problems, not the models.${run.read_only ? "" : ` Resume runs ${run.lost === 1 ? "it" : "them"} again.`}`;
   // While a repository's commands are worked out, the Setup panel on the board says what's happening.
   else if ((run.phase === "collecting" && run.step !== "commands") || run.phase === "failed" || (run.phase === "checking" && !k.total)) line = run.detail;
   const used = Object.entries(run.commands ?? {});

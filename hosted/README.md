@@ -91,8 +91,14 @@ any of this to run pr-eval yourself. Its sign-in package, Blaxel's `@blaxel-ai/s
   `PR_EVAL_ATTEMPTS_AT_ONCE`, `PR_EVAL_JUDGES_AT_ONCE`, `PR_EVAL_SPEND_TOTAL` and
   `PR_EVAL_SPEND_PER_PERSON` when deploying; locally a run at a time, no shared places and no spending limit.
 - **Private repositories:** a run's clone and task folders go when it ends (its report and results
-  stay). With `PR_EVAL_PRIVATE_RETENTION_DAYS` set when deploying, a private run's transcripts go
-  that many days after it ends; unset keeps them.
+  stay).
+- **Zero data retention:** the page logs no prompts, code, documents or answers, and an attempt's
+  transcript is deleted as soon as it is graded ([README](../README.md#zero-data-retention)). The page
+  says so to every visitor, and says that Baseten Model APIs keep nothing. It says the same of Anthropic
+  and OpenAI only for the providers named in `PR_EVAL_ZDR_PROVIDERS` when deploying: name one only once
+  zero data retention is confirmed for the organization of the key the page uses, covering visitors' runs.
+  Until then the page says Claude and GPT calls, and the Claude and GPT judges, fall under that
+  provider's own retention.
 
 ## Deploy
 
@@ -128,6 +134,12 @@ To try a release before the live page gets it, deploy a copy beside it:
 `.venv/bin/python hosted/deploy.py --name pr-eval-staging` has its own sandbox, volume, sign-in and
 preview; `--name pr-eval-staging --delete --volume` removes it.
 
+The knowledge-work page is a site of its own: `.venv/bin/python hosted/deploy.py --site knowledge` deploys
+it to the sandbox `pr-eval-knowledge` (volume `pr-eval-knowledge-data`), with its own preview address,
+access list, sign-in name and link card (`card-knowledge.png`). Its smoke test is one graded answer to the
+first knowledge task (seconds, a few cents), and it skips the quick sample's task folders.
+`--site knowledge --renew` and `--site knowledge --delete` work on it the same way.
+
 `deploy.py` reads the keys from the macOS Keychain or the environment (the list is at the top of
 the file), creates the image, volume, sandbox and public previews when they don't exist yet, and uploads the
 app as a new release, in a folder of its own (`/data/app/releases/<time>-<commit>`; runs, tasks and data
@@ -154,8 +166,7 @@ page's restart, and it keeps running the release it started from: the deploy rem
 once no process runs from it, and keeps the newest three. The restarted page finds a run going by the
 process id in its `run.json` and shows it going; its attempts' model calls reach the restarted meter, which
 reads the same tickets from the volume. `--seed` copies finished runs' summaries (run.json, report.json, report.html, and each
-trial's result.json and condensed, redacted trace, all scanned for credentials first); full
-transcripts stay on your machine. A sandbox keeps the image it was created from: after a new
+trial's result.json, all scanned for credentials first); no transcript or trace leaves your machine. A sandbox keeps the image it was created from: after a new
 image, `deploy.py --delete` and deploy again (runs and sign-in state stay on the volume).
 
 ## Remove
