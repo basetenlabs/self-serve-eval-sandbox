@@ -73,8 +73,9 @@ class ConfigTest(unittest.TestCase):
 
     def test_new_runs_offer_the_standard_glm_and_deepseek_not_their_fast_variants(self):
         models, _ = config.load()
-        self.assertEqual(pipeline.DEFAULT_MODELS, ["claude-opus", "deepseek-v4.1-flash", "glm-5.3"])
+        self.assertEqual(pipeline.DEFAULT_MODELS, ["claude-opus", "deepseek-v4.1-flash", "glm-5.4"])
         self.assertTrue(set(pipeline.DEFAULT_MODELS) <= set(models))
+        self.assertEqual(models["glm-5.4"].model, "zai-org/GLM-5.4")
         self.assertEqual(models["glm-5.3"].model, "zai-org/GLM-5.3")
         self.assertEqual(models["deepseek-v4.1-flash"].model, "deepseek-ai/DeepSeek-V4.1-Flash-1017")
         self.assertEqual(models["deepseek-v4.1-flash"].label, "DeepSeek V4.1 Flash 1017")
@@ -82,6 +83,17 @@ class ConfigTest(unittest.TestCase):
         for old, new in pipeline.RETIRED.items():
             self.assertNotIn(old, models)
             self.assertIn(new, models)
+
+    def test_glm_5_4_is_the_default_glm_and_glm_5_3_stays_offered(self):
+        models, _ = config.load()
+        self.assertNotIn("glm-5.3", pipeline.DEFAULT_MODELS)
+        self.assertNotIn("glm-5.3", pipeline.RETIRED)
+        self.assertEqual(list(models).index("glm-5.4") + 1, list(models).index("glm-5.3"))
+        self.assertEqual(models["glm-5.4"].estimate_from, ["glm-5.3"])
+        self.assertAlmostEqual(models["glm-5.4"].price({"zai-org/GLM-5.4": {"inputTokens": 1_000_000, "outputTokens": 1_000_000}}),
+                               1.40 + 4.40)
+        entry, = pi.models_json(models["glm-5.4"], "http://relay")["providers"]["baseten"]["models"]
+        self.assertEqual((entry["id"], entry["contextWindow"], entry["maxTokens"]), ("zai-org/GLM-5.4", 1048576, 262144))
 
     def test_price_from_table(self):
         usage = {"zai-org/GLM-5.3": {"inputTokens": 1_000_000, "cacheReadInputTokens": 1_000_000, "outputTokens": 100_000}}

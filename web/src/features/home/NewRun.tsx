@@ -21,7 +21,7 @@ import { Readiness } from "./Readiness";
 type Source = "quick" | "repo";
 const COMMANDS = "pr-eval-again-commands"; // a run's install and test commands, handed to the next form once
 type Commands = { setup: string; test: string };
-const MODELS_KEY = "pr-eval-models-3"; // a new name when the default models change, so everyone starts on them once
+const MODELS_KEY = "pr-eval-models-4"; // a new name when the default models change, so everyone starts on them once
 const JUDGES_KEY = "pr-eval-judges"; // the LLM judges switch, on unless turned off
 const ESCALATE_KEY = "pr-eval-escalate"; // cheapest model first, off unless turned on
 // Quick-sample attempts start together (up to state.quick.at_once), so the slowest try sets the end; an

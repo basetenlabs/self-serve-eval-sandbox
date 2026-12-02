@@ -29,7 +29,7 @@ from .config import ROOT
 from .rundir import ACCESS, now, read_json, write_json
 
 DEFAULT_JOBS = ROOT / "jobs"
-DEFAULT_MODELS = ["claude-opus", "deepseek-v4.1-flash", "glm-5.3"]
+DEFAULT_MODELS = ["claude-opus", "deepseek-v4.1-flash", "glm-5.4"]
 # Models no longer offered, and the one that replaced each. A past run keeps the models it ran with (run.json
 # holds them, labels and prices included), so its report reads as before; a new run, or a resumed one, can't
 # name them, and Run again puts the replacement in the form.
