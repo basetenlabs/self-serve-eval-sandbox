@@ -228,6 +228,25 @@ class SmokeStaysAwake(unittest.TestCase):
         self.assertNotIn("--judge", started)  # the page's runs have the judges a run picks by default, and so does this
 
 
+class SmokeTask(unittest.TestCase):
+    def test_the_smoke_runs_the_quick_task_with_the_fewest_changed_lines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folders = []
+            for name, lines, source in [("large", 770, True), ("smallest", 7, True), ("no-source", 3, False),
+                                        ("small", 17, True)]:
+                folder = Path(tmp) / name
+                (folder / "environment").mkdir(parents=True)
+                (folder / "task.toml").write_text(f'[task]\nid = "{name}"\nlines_changed = {lines}\n')
+                (folder / "instruction.md").write_text(name)
+                if source:
+                    (folder / "environment" / "source.tar.gz").write_bytes(b"source")
+                folders.append(folder)
+            with mock.patch.object(deploy, "run", return_value=" ".join(f.name for f in folders)), \
+                    mock.patch.object(deploy.tasks, "sample", return_value={"owner/repo": [1, 2, 3, 4]}), \
+                    mock.patch.object(deploy.tasks, "collect", return_value=folders):
+                self.assertEqual(deploy.copy_quick_tasks({}), "smallest")
+
+
 class PageSandboxes(unittest.TestCase):
     def test_the_pages_runs_make_their_sandboxes_with_the_deploys_key_in_its_team(self):
         """Nobody connects a workspace of their own: every run's sandboxes are in the page's Baseten team."""

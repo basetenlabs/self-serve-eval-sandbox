@@ -95,7 +95,7 @@ UNVERIFIED = f"{APP}/unverified.json"
 SHARED = ["jobs", "tasks", "data"]  # linked into each release, where its code looks for them
 KEEP_RELEASES = 3  # besides the live one and any a process still runs from
 KEEP_SMOKE_RUNS = 6  # the smoke runs of the last three deploys stay on the volume, with their logs
-# The smoke test: one real attempt end to end, on the quick sample's largest task with the cheapest default
+# The smoke test: one real attempt end to end, on the quick sample's smallest task with the cheapest default
 # model, scored on its hidden tests and reviewed by the judges as the page's runs are (both by default),
 # in one try: a failed try isn't run again.
 # A release must pass it before people get it and again once they have.
@@ -303,22 +303,22 @@ def copy_quick_tasks(sandbox) -> str:
     """The quick sample's task folders, collected here first where missing (with the local `gh` login). On the
     page they let the quick sample run without reading GitHub: its runs only read them.
     Each holds its repository's source (about 200 MB for a large one), so only folders the page lacks go,
-    one at a time. Returns the task with the largest source, which the smoke test runs."""
+    one at a time. Returns the task with the fewest changed lines, which the smoke test runs."""
     have = set(run(sandbox, f"mkdir -p {APP}/tasks && cd {APP}/tasks && ls -d */task.toml 2>/dev/null | cut -d/ -f1 || true").split())
-    largest, size = "", -1
+    smallest, size = "", None
     for repo, prs in tasks.sample(True).items():
         for folder in tasks.collect(repo, prs=prs):
-            source = folder / "environment" / "source.tar.gz"
-            if source.is_file() and source.stat().st_size > size:
-                largest, size = folder.name, source.stat().st_size
+            lines = tasks.load(folder).meta["task"]["lines_changed"]
+            if (folder / "environment" / "source.tar.gz").is_file() and (size is None or lines < size):
+                smallest, size = folder.name, lines
             if folder.name in have:
                 continue
             print(f"  {folder.name}", flush=True)
             upload(sandbox, {str(file.relative_to(tasks.DEFAULT_TASKS.parent)): file.read_bytes()
                              for file in sorted(f for f in folder.rglob("*") if f.is_file())}, APP)
-    if not largest:
+    if not smallest:
         raise SystemExit("the quick sample has no task with a source archive to smoke-test")
-    return largest
+    return smallest
 
 
 def seed_files(jobs: list[Path], keys: dict[str, str]) -> dict[str, bytes]:

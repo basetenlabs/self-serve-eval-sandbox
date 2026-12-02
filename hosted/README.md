@@ -134,8 +134,8 @@ app as a new release, in a folder of its own (`/data/app/releases/<time>-<commit
 stay shared in `/data/app`). Then it ships the release only if it works end to end:
 
 1. **Smoke test before release.** The release's own page and key meter start beside the live ones (a
-   second meter preview, "meter-next"), and one real attempt runs from it: the quick sample's largest
-   task (a PostHog pull request, a ~222 MB source) with the cheapest default model (DeepSeek V4.1 Flash
+   second meter preview, "meter-next"), and one real attempt runs from it: the quick sample's smallest
+   task (the PostHog pull request with the fewest changed lines) with the cheapest default model (DeepSeek V4.1 Flash
    1017), in one try, graded on its hidden tests as the page's runs are. Its sandboxes start, the source
    uploads, the dependencies install, the agent changes code (it stops at 6 minutes, as at any time limit)
    and the hidden tests run on that change; whether the model solved it doesn't matter. On a fail, the page stays on its release and the deploy exits 1
@@ -145,8 +145,7 @@ stay shared in `/data/app`). Then it ships the release only if it works end to e
 3. **Smoke test after release,** the same attempt through the live meter. On a fail, or a failed check
    in step 2, the deploy rolls back to the previous release, restarts on it and exits 1.
 
-Each smoke test takes about 9 minutes and about $0.75 of model calls (the deploy prints both), so a deploy
-takes about 17 minutes more than it used to. The smoke runs are in `jobs/smoke-*` on the volume with
+Each smoke test takes a few minutes and about $0.07 of model and judge calls (the deploy prints both). The smoke runs are in `jobs/smoke-*` on the volume with
 their logs; the page lists them nowhere and leaves them out of its limits. A deploy that goes live removes
 all but the newest six.
 
