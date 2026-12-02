@@ -39,7 +39,7 @@ pr-eval serve
 It opens http://127.0.0.1:8765, with a checklist of anything still missing. Then:
 
 1. Pick the **Quick sample** (11 merged PRs from PostHog's Python codebase, 10 small and 1 large, about 35 minutes, or up to three times that when a model needs every try) or **Your pull requests**: paste links, or type a repository and choose from its merged PRs (a mix of fixes, features and security changes is ticked for you).
-2. Choose the models to compare (Claude Opus 5.5, DeepSeek V4.1 Flash 1017 and GLM-5.3 to start).
+2. Choose the models to compare (Claude Opus 5.5, DeepSeek V4.1 Flash 1017 and GLM-5.4 to start).
 3. Press **Start run**. When it finishes, **Open report** opens on the **Simple** view: PRs solved, cost per solved task and time per task for each model, and a chart of share solved against cost. **Detailed** adds every attempt's diff, trace and test output, and the judges' review on a run with them. The page remembers your choice; add `?view=detail` or `?view=simple` to a report's link to open it on that view.
 
 The first run builds the trial image on Baseten, which takes a few minutes once. Private repositories work through your `gh` login.
@@ -51,7 +51,7 @@ Install and test commands are worked out when the run starts: a guess from the r
 The page runs this same command:
 
 ```bash
-pr-eval run your-org/your-repo --limit 10 --models claude-opus,deepseek-v4.1-flash,glm-5.3
+pr-eval run your-org/your-repo --limit 10 --models claude-opus,deepseek-v4.1-flash,glm-5.4
 pr-eval run                                         # the sample tasks
 pr-eval run your-org/your-repo --pr 123 --pr 456    # exactly these PRs
 pr-eval run https://github.com/o/a/pull/12 x/b#9    # or links, from any number of repositories
@@ -107,7 +107,7 @@ Stop with Ctrl-C and continue with `pr-eval run --resume jobs/<run>`. On a finis
 
 ## Models
 
-`configs/models.toml` lists the models and their prices: `claude-opus`, `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6-luna`, `claude-sonnet`, `claude-haiku`, `glm-5.3`, `kimi-k3.1-pro`, `muse-spark`, `deepseek-v4.1-flash` (DeepSeek V4.1 Flash 1017), `nemotron-3.5-super`. Claude models use the Anthropic Messages API, GPT models OpenAI Responses and the open models Baseten's Chat Completions. A model Pi's catalog doesn't list yet gives its limits in a `pi = { context_window, max_tokens }` line. To add a model, copy an entry for its provider and set its model id and prices; `estimate_from` lists models whose past runs estimate a new one's cost and time until it has its own. The Fast variants (`glm-5.3-fast`, `deepseek-v4.1-flash-1017-fast`) and `kimi-k3` are no longer offered: past runs with them keep their reports, and Run again picks the standard model.
+`configs/models.toml` lists the models and their prices: `claude-opus`, `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6-luna`, `claude-sonnet`, `claude-haiku`, `glm-5.4`, `glm-5.3`, `kimi-k3.1-pro`, `muse-spark`, `deepseek-v4.1-flash` (DeepSeek V4.1 Flash 1017), `nemotron-3.5-super`. Claude models use the Anthropic Messages API, GPT models OpenAI Responses and the open models Baseten's Chat Completions. A model Pi's catalog doesn't list yet gives its limits in a `pi = { context_window, max_tokens }` line. To add a model, copy an entry for its provider and set its model id and prices; `estimate_from` lists models whose past runs estimate a new one's cost and time until it has its own. The Fast variants (`glm-5.3-fast`, `deepseek-v4.1-flash-1017-fast`) and `kimi-k3` are no longer offered: past runs with them keep their reports, and Run again picks the standard model.
 
 ## Development
 
