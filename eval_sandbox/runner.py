@@ -1,4 +1,4 @@
-"""Run Claude Code trials in Baseten sandboxes.
+"""Run coding-agent trials in Baseten sandboxes: Pi (pi.py) by default, or Claude Code.
 
 A trial is one (task, model, attempt). Setup installs dependencies with the
 network open. Everything after it runs in a jail with no network (docker/jail.py):
@@ -6,9 +6,11 @@ the agent's only way out is the model relay, a process outside its jail that it
 reaches through one socket and that calls the model provider and nothing else.
 The agent's patch is saved and its entire sandbox deleted. A second sandbox,
 set up the same way while the agent works, then gets the patch and the hidden
-tests. The reference patch is used only by separate validation sandboxes and
-the host-side judge. On a task still being checked, an attempt's own sandbox is
-set up alongside the check, and its agent starts only once the check passes.
+tests. The reference patch is used only by separate validation sandboxes and,
+on a run with judges, the host-side judges, who review a change beside its tests
+but never decide whether it is solved. On a task still being checked, an
+attempt's own sandbox is set up alongside the check, and its agent starts only
+once the check passes.
 """
 from __future__ import annotations
 
@@ -25,11 +27,11 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import causes, meter, runtime
+from . import causes, meter, pi, runtime, slots, tasks
 from . import judge as judge_mod
 from .config import API_KEYS, PROVIDER_URLS, Model, Panel, credential_env, redact_file, redact_known, sandbox_credential
-from .rundir import charge, forget, now, write_json
-from .tasks import TEST_FILE, Task, signatures, snapshot
+from .rundir import charge, forget, now, read_json, write_json
+from .tasks import AGENT_SECONDS, TEST_FILE, Task, signatures, snapshot
 from .tasks import load as load_task
 
 DEFAULT_IMAGE = runtime.DEFAULT_IMAGE
@@ -38,12 +40,36 @@ PROXY_PORT = 18787
 # so `--resume` runs them again.
 STOPPING = threading.Event()
 
-PROMPT = """You are working in a checkout of the {repo} repository (the current directory).
-Make the code change requested below, the way a contributor would for a pull request.
-You can read the code, run the existing tests and add tests of your own. Nobody is
-available to answer questions, so make reasonable decisions and finish the change.
+CLAUDE_CODE = "claude-code"
+HARNESSES = (pi.NAME, CLAUDE_CODE)
 
-{instruction}"""
+# The agent's first message; the harness's own system prompt stays as it is. It says what a contributor
+# knows before starting: the repository, the request, how the change will be checked, and what this machine allows.
+FIRST_MESSAGE = """You are in a checkout of the {repo} repository: the current directory, a git repository at \
+the commit this pull request starts from. Make the change it asks for, the way a contributor would.
+
+<pull-request>
+{instruction}
+</pull-request>
+
+How your change is checked: when you stop, the pull request's own tests, which you can't see, are added \
+to the repository and run with
+
+    {test}
+
+Your change passes if they pass.{names} Changes you make to test files are set aside for this run, so \
+it checks your change to the code.
+
+Your environment:
+- There is no network. Dependencies are already installed; nothing else can be downloaded, and GitHub \
+can't be reached.
+- You have {limit}. Whatever is in the working tree when you stop, or when time runs out, is what gets \
+checked.
+- Nobody is available to answer questions, so make reasonable decisions and finish the change.
+
+You are done when the change is in the working tree (committing it is up to you) and the repository's \
+existing tests still pass."""
+NAMED = ' They call the code by the names listed under "Names the tests use", so keep those exactly.'
 
 # Claude Code's own settings that belong to the harness, not the model: every model driven
 # by Claude Code runs under the same ceilings, whoever hosts it.
@@ -79,8 +105,10 @@ DISALLOWED_TOOLS = "WebFetch,WebSearch"
 CACHES = ("__pycache__/", "*.py[co]", ".pytest_cache/", ".mypy_cache/", ".ruff_cache/")
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+# Claude Code says "API Error: ..."; Pi gives the provider's status first ("400: {...}").
 PROVIDER_ERROR = re.compile(r"API Error|authentication|unauthori[sz]ed|invalid api key|credit balance|"
-                            r"rate limit|overloaded|\b(?:401|403|429|5\d\d)\b|ECONNREFUSED|fetch failed", re.I)
+                            r"rate limit|overloaded|\b(?:401|403|429|5\d\d)\b|ECONNREFUSED|fetch failed|"
+                            r"^[45]\d\d: |Connection error", re.I)
 
 
 def stage(path: Path, name: str, **extra) -> None:
@@ -102,6 +130,7 @@ class Settings:
     memory: int = 4096                 # MB; a task that needs more says so (memory_mb)
     region: str = "us-pdx-1"
     agent_timeout: int | None = None   # overrides the task's own
+    harness: str = pi.NAME             # or "claude-code"; a resumed run keeps its own (pipeline.restore_execution)
     judge: Panel | None = None
     keep_sandboxes: bool = False
 
@@ -124,12 +153,55 @@ def trial_name(task: Task, model: Model, attempt: int) -> str:
     return f"{task.id}__{model.key}__{attempt}"
 
 
-def agent_script(model: Model, meter_url: str | None = None) -> tuple[str, str, dict[str, str]]:
-    """The shell that starts the model relay, the shell that starts Claude Code for this model in its jail,
-    and the non-secret env Claude Code needs. With `meter_url`, the relay calls the provider through the key
+def first_message(task: Task, seconds: int) -> str:
+    """What the agent is asked: the request, and how the change will be checked."""
+    instruction = task.instruction.strip()
+    return FIRST_MESSAGE.format(repo=task.meta["task"]["repo"], instruction=instruction, test=shown_test(task),
+                                names=NAMED if "## Names the tests use" in instruction else "",
+                                limit=duration(seconds))
+
+
+def shown_test(task: Task) -> str:
+    """The hidden tests' command as the agent sees it: the PR's test files (Grafana: their packages) said to
+    be there, not named. Only the names the tests call reach the agent, never which tests they are."""
+    paths = task.meta["verifier"].get("test_files") or []
+    hidden = set(paths) | {"./" + os.path.dirname(p) for p in paths if os.path.dirname(p)}
+    words, shown = [], False
+    for word in task.meta["verifier"]["test"].split(" "):
+        if word.strip("'\"") in hidden:
+            if not shown:
+                words.append("<the pull request's tests>")
+            shown = True
+        else:
+            words.append(word)
+    return " ".join(words)
+
+
+def duration(seconds: int) -> str:
+    if seconds % 3600 == 0:
+        return "an hour" if seconds == 3600 else f"{seconds // 3600} hours"
+    return f"{round(seconds / 60)} minutes"
+
+
+# Run first in the agent's script: wait for the relay's socket, which the jail's one port leads to.
+RELAY_WAIT = (f"for i in $(seq 1 100); do [ -S {RELAY_SOCKET} ] && break; sleep 0.1; done\n"
+              f"[ -S {RELAY_SOCKET} ] || {{ echo 'pr-eval: the model relay did not start' >&2; exit {RELAY_MISSING}; }}\n")
+
+
+def agent_script(model: Model, meter_url: str | None = None,
+                 harness: str = CLAUDE_CODE) -> tuple[str, str, dict[str, str]]:
+    """The shell that starts the model relay, the shell that starts the agent for this model in its jail,
+    and the non-secret env the agent needs. With `meter_url`, the relay calls the provider through the key
     meter instead (see meter.py)."""
-    env = dict(HARNESS_ENV)
     upstream = meter.base_url(meter_url, model.provider) if meter_url else PROVIDER_URLS[model.provider]
+    if harness == pi.NAME:
+        # Pi speaks each provider's own API, so the relay only signs each call and passes it on.
+        relay = (f"rm -f {RELAY_SOCKET}; exec python3 /opt/eval/proxy.py --upstream {shlex.quote(upstream)} "
+                 f"--socket {RELAY_SOCKET} --log-file /logs/proxy.log")
+        before, command = pi.launch(model, f"http://127.0.0.1:{PROXY_PORT}")
+        script = f"{RELAY_WAIT}{before}exec {JAIL} --net none --bridge {PROXY_PORT}={RELAY_SOCKET} -- {command}\n"
+        return relay, script, dict(pi.ENV)
+    env = dict(HARNESS_ENV)
     # Translated calls use the selected effort. Native Claude requests pass through.
     effort = f"--effort {shlex.quote(model.effort)} " if model.provider in API_KEYS else ""
     program = "python3 /opt/eval/proxy.py"
@@ -157,24 +229,22 @@ def agent_script(model: Model, meter_url: str | None = None) -> tuple[str, str, 
         signs_in = f'export ANTHROPIC_AUTH_TOKEN="${key_name}"; unset {key_name}\n'
     else:
         env["ANTHROPIC_MODEL"] = model.model
-    script = (
-        f"for i in $(seq 1 100); do [ -S {RELAY_SOCKET} ] && break; sleep 0.1; done\n"
-        f"[ -S {RELAY_SOCKET} ] || {{ echo 'pr-eval: the model relay did not start' >&2; exit {RELAY_MISSING}; }}\n"
-        f"{signs_in}"
-        f"exec {JAIL} --net none --bridge {PROXY_PORT}={RELAY_SOCKET} -- {claude}\n")
+    script = f"{RELAY_WAIT}{signs_in}exec {JAIL} --net none --bridge {PROXY_PORT}={RELAY_SOCKET} -- {claude}\n"
     return relay, script, env
 
 
 def run_agent(container: str, model: Model, placeholder_env: dict, relay_headers: dict, log_path: Path, timeout: int,
-              meter_url: str | None = None) -> dict:
-    """Run Claude Code remotely and collect the durable stream log.
+              meter_url: str | None = None, harness: str = CLAUDE_CODE) -> dict:
+    """Run the agent remotely and collect the durable stream log.
 
     `placeholder_env` holds the attempt's placeholder credential, never a real key. `relay_headers` is
     what the model relay signs each call with, the key or the attempt's meter ticket (see
     config.sandbox_credential and meter.admit): the relay runs outside the agent's jail, and is the only
     process in the sandbox that ever has it.
     """
-    relay, script, env_vars = agent_script(model, meter_url)
+    relay, script, env_vars = agent_script(model, meter_url, harness)
+    if harness == pi.NAME:
+        placeholder_env = pi.credential_env(placeholder_env)
     with at("network"):
         runtime.start(container, RELAY, relay, env={"PROXY_UPSTREAM_HEADERS": json.dumps(relay_headers)},
                       timeout=timeout + 120, log=RELAY_LOG)
@@ -195,9 +265,15 @@ def run_agent(container: str, model: Model, placeholder_env: dict, relay_headers
     runtime.download(container, "/logs/agent.jsonl", log_path)  # streamed: the log can be tens of MB
     for path in (log_path, log_path.with_suffix(".stderr")):
         redact_file(path)
-    compact_stream(log_path)
+    if harness == pi.NAME:
+        pi.compact(log_path)
+        summary = pi.summarize(log_path, model)
+        summary["tokens"] = token_totals(summary["model_usage"])
+    else:
+        compact_stream(log_path)
+        summary = summarize_stream(log_path)
     return {"exit_code": result.code, "timed_out": result.timed_out,
-            "seconds": round(time.monotonic() - started, 1), **summarize_stream(log_path)}
+            "seconds": round(time.monotonic() - started, 1), **summary}
 
 
 def summarize_stream(path: Path) -> dict:
@@ -448,22 +524,59 @@ def sandbox_memory(task: Task, settings: Settings) -> int:
     return max(settings.memory, int(task.meta["environment"].get("memory_mb", 0)))
 
 
-def prepare_workspace(container: str, task: Task, log_dir: Path, whose: str = "the agent's") -> tuple[str | None, dict]:
-    """Base source in /workspace, dependencies installed, both committed as the baseline.
+# Hides what setup left untracked from `git status`, as patterns anchored to it, with the
+# characters .gitignore treats as special escaped.
+HIDE_UNTRACKED = r"""git ls-files -z --others --exclude-standard --directory | python3 -c 'import re, sys
+sys.stdout.writelines("/" + re.sub(r"[][*?\\ ]", lambda m: "\\" + m[0], p) + "\n" for p in sys.stdin.read().split("\0") if p)' >>.git/info/exclude"""
+COMMIT = "git -c user.name=eval -c user.email=eval@localhost commit -q --no-verify --allow-empty -m"
+HISTORY_ADDED = "pr-eval: history added"
+
+
+def add_history(past: tasks.History) -> str:
+    """Shell that turns the unpacked source into a clone at the base commit: its history's objects, main
+    at the base commit, and where the history stops. Only when the source is exactly the base commit's
+    files (git archive can leave some out); otherwise the base is a commit of its own, as without history."""
+    shallow = f"printf '%s\\n' {' '.join(past.shallow)} >.git/shallow && " if past.shallow else ""
+    return (f"git index-pack --stdin </tmp/history.pack >/dev/null && rm /tmp/history.pack && git add -A && "
+            f'if [ "$(git write-tree)" = "$(git rev-parse -q --verify {past.base}^{{tree}})" ]; then '
+            f"{shallow}git update-ref refs/heads/main {past.base} && echo '{HISTORY_ADDED}'; else {COMMIT} base; fi")
+
+
+def recent_history(task: Task) -> tasks.History | None:
+    try:
+        return tasks.history(task)
+    except Exception as exc:  # noqa: BLE001 - the checkout works without history, as it did before it had any
+        print(f"({task.id}: no git history for the agent: {str(exc)[-300:]})", flush=True)
+        return None
+
+
+def prepare_workspace(container: str, task: Task, log_dir: Path, whose: str = "the agent's",
+                      history: bool = False) -> tuple[str | None, dict]:
+    """Base source in /workspace, dependencies installed, both in the baseline commit.
 
     Returns (invalid reason or None, setup stats); its log is log_dir/setup.log. A sandbox error
     raises StepFailed, naming the step. The baseline includes whatever setup wrote outside
     .gitignore and CACHES, so the agent's diff is only the agent's.
+
+    With `history` (the agent's sandbox) /workspace is, where the task's repository clone is here, a
+    git repository at the base commit with the commits before it and no others, like a developer's
+    clone. Setup's changes then stay out of its history: untracked files it wrote are hidden from
+    `git status`, changes to tracked files are left uncommitted, and the baseline is a commit no
+    branch points to. Otherwise "base" and "setup" are the repository's only commits.
     """
-    commit = "git -c user.name=eval -c user.email=eval@localhost commit -q --no-verify --allow-empty -m"
+    past = None
     with at("upload", whose):
         runtime.upload(container, snapshot(task), "/tmp/source.tar.gz")
+        if history and (past := recent_history(task)):
+            runtime.upload(container, past.pack, "/tmp/history.pack")
         code, out, _ = sh(container, f"tar -xzf /tmp/source.tar.gz -C /workspace && rm /tmp/source.tar.gz && "
                                      f"git init -q -b main && printf '%s\\n' {' '.join(map(shlex.quote, CACHES))} "
-                                     f">>.git/info/exclude && git add -A && {commit} base", timeout=300)
+                                     f">>.git/info/exclude && "
+                                     + (add_history(past) if past else f"git add -A && {COMMIT} base"), timeout=300)
     if code != 0:
         (log_dir / "setup.log").write_text(out)
         return "workspace-error", {}
+    cloned = past is not None and out.strip().endswith(HISTORY_ADDED)
     started = time.monotonic()
     timeout = int(task.meta["environment"].get("setup_timeout_sec", 900))
     logs = []
@@ -475,16 +588,26 @@ def prepare_workspace(container: str, task: Task, log_dir: Path, whose: str = "t
                 break
             time.sleep(wait)
         (log_dir / "setup.log").write_text("\n--- setup again ---\n".join(logs))
-        stats = {"exit_code": code, "timed_out": timed_out, "seconds": round(time.monotonic() - started, 1)}
+        stats = {"exit_code": code, "timed_out": timed_out, "seconds": round(time.monotonic() - started, 1),
+                 "history_commits": past.commits if cloned else 0}
         if code != 0:
             return ("setup-timeout" if timed_out else "setup-error"), stats
-        code, out, timed_out = sh(container, f"git add -A && {commit} setup", timeout=120)
+        if cloned:
+            code, out, timed_out = sh(container, f"{HIDE_UNTRACKED} && git add -A && if git diff --cached --quiet HEAD; "
+                                                 "then baseline=$(git rev-parse --verify HEAD); else baseline=$(git -c "
+                                                 "user.name=eval -c user.email=eval@localhost commit-tree "
+                                                 '"$(git write-tree)" -p HEAD -m setup); fi && git reset -q && '
+                                                 'echo "$baseline"', timeout=120)
+        else:
+            code, out, timed_out = sh(container, f"git add -A && {COMMIT} setup", timeout=120)
         if code or timed_out:
             return "setup-commit-error", stats
-        code, out, _ = sh(container, "git rev-parse --verify HEAD", timeout=30)
-        if code != 0 or not re.fullmatch(r"[0-9a-f]{40}", out.strip()):
+        if not cloned:
+            code, out, _ = sh(container, "git rev-parse --verify HEAD", timeout=30)
+        baseline = out.strip().rsplit("\n", 1)[-1]
+        if code != 0 or not re.fullmatch(r"[0-9a-f]{40}", baseline):
             return "workspace-error", stats
-    stats["baseline"] = out.strip()
+    stats["baseline"] = baseline
     return None, stats
 
 
@@ -553,14 +676,51 @@ def run_tests(container: str, task: Task, log_path: Path) -> dict:
             "seconds": round(time.monotonic() - started, 1), "summary": test_summary(out), "output": out}
 
 
+# In an attempt's folder: the tries its model already failed, one folder each (tries/1, tries/2, ...).
+TRIES = "tries"
+# What the attempt's result keeps of each earlier try, for the report and the page.
+TRY_AGENT = ("seconds", "retry_wait_seconds", "cost_usd", "cost_source", "timed_out", "num_turns", "tokens",
+             "rate_limited_retries")
+
+
 def fresh_folder(trial_dir: Path) -> str | None:
-    """Empty an attempt's folder. Returns why its last try was invalid, if it was."""
-    # An attempt starts in a clean folder: one cut short or lost to infrastructure leaves files behind.
-    earlier = trial_dir / "result.json"
-    rerun_after = json.loads(earlier.read_text()).get("invalid_reason") if earlier.is_file() else None
-    shutil.rmtree(trial_dir, ignore_errors=True)
-    trial_dir.mkdir(parents=True)
-    return rerun_after
+    """Empty an attempt's folder for its next try. Returns why its last try was invalid, if it was.
+
+    A try the model failed moves to tries/<n>/ and stays part of the attempt: its cost and time count.
+    Anything else left behind, a try cut short or lost to infrastructure, is deleted."""
+    earlier = read_json(trial_dir / "result.json")
+    kept = trial_dir / TRIES
+    if earlier.get("outcome") == "failed":
+        target = kept / str(earlier.get("try") or 1)
+        shutil.rmtree(target, ignore_errors=True)
+        target.mkdir(parents=True)
+        for path in list(trial_dir.iterdir()):
+            if path.name != TRIES:
+                path.rename(target / path.name)
+        return None
+    for path in list(trial_dir.iterdir()) if trial_dir.is_dir() else []:
+        if path.name == TRIES:
+            continue
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            path.unlink(missing_ok=True)
+    trial_dir.mkdir(parents=True, exist_ok=True)
+    return earlier.get("invalid_reason")
+
+
+def earlier_tries(trial_dir: Path) -> list[dict]:
+    """The tries of this attempt its model already failed, oldest first, each in brief."""
+    found = []
+    for path in (trial_dir / TRIES).glob("*/result.json"):
+        r = read_json(path)
+        if r.get("outcome") == "failed" and path.parent.name.isdigit():
+            found.append({"try": int(path.parent.name), "outcome": "failed", "started_at": r.get("started_at"),
+                          "finished_at": r.get("finished_at"),
+                          "agent": {k: (r.get("agent") or {}).get(k) for k in TRY_AGENT},
+                          "diff": r.get("diff"), "tests": {k: (r.get("tests") or {}).get(k) for k in ("passed", "summary")},
+                          "judge": {k: (r.get("judge") or {}).get(k) for k in ("verdict", "reason")} if r.get("judge") else None})
+    return sorted(found, key=lambda t: t["try"])
 
 
 @dataclass
@@ -589,7 +749,7 @@ def prepare_trial(task: Task, trial_dir: Path, run_id: str, settings: Settings) 
         with at("boot"):
             start_container(ready.container, run_id, settings, memory)
         stage(live, "setup", started_at=ready.started_at)
-        ready.reason, ready.setup = prepare_workspace(ready.container, task, trial_dir)
+        ready.reason, ready.setup = prepare_workspace(ready.container, task, trial_dir, history=True)
     except Exception as exc:  # noqa: BLE001 - an attempt's errors are run_trial's to record
         ready.error = exc
     return ready
@@ -612,25 +772,32 @@ LOGS = {"workspace-error": "setup.log", "setup-error": "setup.log", "setup-timeo
 
 
 def run_trial(task: Task, model: Model, attempt: int, trial_dir: Path, run_id: str, settings: Settings,
-              ready: Ready | None = None) -> dict:
-    """One attempt, in a sandbox `ready` from prepare_trial or one of its own.
+              ready: Ready | None = None, tries: int = 1) -> dict:
+    """One attempt, in a sandbox `ready` from prepare_trial or one of its own, as try `try` of `tries`.
 
+    The hidden tests alone decide whether it is solved. On a run with judges they review the change
+    beside the tests, unless the try failed and another follows it from scratch (trial_runner).
     An attempt that isn't scored says why (causes.py): `step`, `cause` and `log`, and `transient`
     when trying it again could go differently.
     """
     rerun_after = ready.rerun_after if ready else fresh_folder(trial_dir)
+    earlier = earlier_tries(trial_dir)
     container = ready.container if ready else container_name(run_id)
     verifier = container_name(run_id)
     verify_dir = trial_dir / "verification"
     verify_dir.mkdir(exist_ok=True)
     result = {"trial": trial_name(task, model, attempt), "task_id": task.id, "model": model.key,
-              "model_id": model.model, "attempt": attempt, "started_at": ready.started_at if ready else now(),
-              "outcome": None,
+              "model_id": model.model, "attempt": attempt, "try": len(earlier) + 1,
+              "started_at": ready.started_at if ready else now(), "outcome": None,
               "invalid_reason": None, **environment_identity(settings),
               "agent_sandbox": container, "verifier_sandbox": verifier}
     if rerun_after:
         result["rerun_after"] = rerun_after
-    agent_timeout = settings.agent_timeout or int(task.meta["agent"].get("timeout_sec", 1800))
+    if earlier:  # the tries the model failed before this one: the attempt's cost and time include them
+        result["earlier_tries"] = earlier
+    since = {"started_at": result["started_at"], **({"try": result["try"]} if earlier else {})}  # for the live view
+    # Tasks collected before the limit went up to an hour keep their old 30 minutes in task.toml: the hour applies to them too.
+    agent_timeout = settings.agent_timeout or max(int(task.meta["agent"].get("timeout_sec", 0)), AGENT_SECONDS)
     memory = sandbox_memory(task, settings)
     alive = [container, verifier]  # reconcile by exact name even if allocation times out
     created = threading.Event()
@@ -647,7 +814,7 @@ def run_trial(task: Task, model: Model, attempt: int, trial_dir: Path, run_id: s
 
     def finish(outcome: str, reason: str | None = None, *, step: str | None = None, cause: str | None = None,
                log: str | None = None, transient: bool = False) -> dict:
-        forget(trial_dir)  # zero data retention: the result stays, the transcript goes
+        forget(trial_dir)
         result["outcome"], result["invalid_reason"] = outcome, reason
         if outcome == "invalid":
             verifier_side = (reason or "").startswith("verifier-") and reason not in LOGS
@@ -687,33 +854,34 @@ def run_trial(task: Task, model: Model, attempt: int, trial_dir: Path, run_id: s
         if ready and ready.error:
             raise ready.error
         if not ready:
-            stage(live, "sandboxes", started_at=result["started_at"])
+            stage(live, "sandboxes", **since)
         verifier_ready = helper.submit(ready_verifier)
         if ready:
             reason, result["setup"] = ready.reason, ready.setup
         else:
             start_container(container, run_id, settings, memory)
-            stage(live, "setup", started_at=result["started_at"])
-            reason, result["setup"] = prepare_workspace(container, task, trial_dir)
+            stage(live, "setup", **since)
+            reason, result["setup"] = prepare_workspace(container, task, trial_dir, history=True)
         if reason:
             return finish("invalid", reason)
         step = "upload"
-        prompt = PROMPT.format(repo=task.meta["task"]["repo"], instruction=task.instruction.strip())
+        prompt = first_message(task, agent_timeout)
         (trial_dir / "prompt.md").write_text(prompt)
         runtime.upload(container, trial_dir / "prompt.md", "/tmp/instruction.md")
         step = "agent"
-        stage(live, "agent", started_at=result["started_at"])
+        stage(live, "agent", **since)
         # The agent ran, so it spent: charged below, or unpriced in `finally` if this ends first. Through
         # the meter every call is in the ledger already.
         charged = ticket is not None
         agent = run_agent(container, model, placeholder_env, relay_headers, trial_dir / "agent.jsonl", agent_timeout,
-                          meter_url)
+                          meter_url, settings.harness)
         if ticket:
             ticket.unlink(missing_ok=True)
         runtime.download(container, "/logs/proxy.log", trial_dir / "proxy.log", optional=True)
         redact_file(trial_dir / "proxy.log")
-        result["agent"] = add_proxy_waits(price_agent(agent, model, trial_dir / "agent.jsonl", trial_dir / "proxy.log"),
-                                          trial_dir / "proxy.log")
+        if settings.harness != pi.NAME:  # Pi's summary priced each call already
+            agent = price_agent(agent, model, trial_dir / "agent.jsonl", trial_dir / "proxy.log")
+        result["agent"] = add_proxy_waits(agent, trial_dir / "proxy.log")
         if not ticket:
             charge(trial_dir, "agent", model.key, result["agent"].get("cost_usd"))
         charged = True
@@ -730,7 +898,7 @@ def run_trial(task: Task, model: Model, attempt: int, trial_dir: Path, run_id: s
         # A finished top-level process is not proof its detached children stopped.
         # Destroy the entire agent VM BEFORE any hidden tests leave this host.
         step = "tests"
-        stage(live, "tests", started_at=result["started_at"], diff=result["diff"])
+        stage(live, "tests", **since, diff=result["diff"])
         runtime.delete(container)
         alive.remove(container)
         reason, result["verifier_setup"] = verifier_ready.result()
@@ -777,21 +945,24 @@ def run_trial(task: Task, model: Model, attempt: int, trial_dir: Path, run_id: s
 
     if result.get("cleanup_error"):
         return finish("invalid", "sandbox-cleanup-error", log="error.log")
-    if not patch.strip():
-        result["judge"] = {"verdict": "fail", "reason": "The agent made no changes.", "skipped": True}
-        return finish("failed")
+    outcome = "solved" if patch.strip() and tests["passed"] else "failed"  # the hidden tests alone decide
     if settings.judge is None:
-        return finish("solved" if tests["passed"] else "failed")
-    stage(live, "judge", started_at=result["started_at"], diff=result["diff"], tests_passed=tests["passed"])
-    result["judge"], outcome, reason = judge_attempt(settings.judge, task, patch, tests, test_output, trial_dir)
-    return finish(outcome, reason)
+        return finish(outcome)
+    if not patch.strip():  # a run with judges says why they weren't asked
+        result["judge"] = {"verdict": "fail", "reason": "The agent made no changes.", "skipped": True}
+        return finish(outcome)
+    if outcome == "failed" and result["try"] < tries:  # tried again from scratch: the judges review the last try
+        return finish(outcome)
+    stage(live, "judge", **since, diff=result["diff"], tests_passed=tests["passed"])
+    result["judge"] = judge_attempt(settings.judge, task, patch, tests, test_output, trial_dir)
+    return finish(outcome)
 
 
-def judge_attempt(judge: Panel, task: Task, patch: str, tests: dict, test_output: str,
-                  trial_dir: Path) -> tuple[dict, str, str | None]:
-    """Grade one attempt and save the verdict. Returns (verdict, outcome, invalid reason).
+def judge_attempt(judge: Panel, task: Task, patch: str, tests: dict, test_output: str, trial_dir: Path) -> dict:
+    """The judges' review of one attempt, saved as judge.json and charged to the run: their verdict, reason
+    and problems, or the error that kept them from giving one.
 
-    Solved needs both: the hidden tests passed and the judges' final verdict was pass.
+    A review only, shown beside the tests: neither the verdict nor an error changes the attempt's outcome.
     """
     started = time.monotonic()
     verdict = judge_mod.grade(judge, task, patch, tests, test_output)
@@ -800,9 +971,7 @@ def judge_attempt(judge: Panel, task: Task, patch: str, tests: dict, test_output
         if vote.get("cost_usd") is not None or vote.get("input_tokens") is not None:  # it answered, so it was paid
             charge(trial_dir, "judge", vote.get("model") or "", vote.get("cost_usd"))
     write_json(trial_dir / "judge.json", verdict)
-    if verdict.get("error"):
-        return verdict, "invalid", "judge-error"
-    return verdict, ("solved" if tests["passed"] and verdict["verdict"] == "pass" else "failed"), None
+    return verdict
 
 
 def validate_task(task: Task, settings: Settings, run_id: str = "validate") -> dict:
@@ -836,6 +1005,7 @@ def validate_task(task: Task, settings: Settings, run_id: str = "validate") -> d
         step = "tests"
         if reason:
             record["status"] = reason
+            record["hint"] = causes.environment(log_text(log_dir / "setup.log"))
             return record
         stage(live, "base", run_id=run_id)
         base = run_tests(container, task, log_dir / "base.log")
@@ -854,6 +1024,7 @@ def validate_task(task: Task, settings: Settings, run_id: str = "validate") -> d
             record["status"] = "timeout"
         elif not reference["passed"]:
             record["status"] = "reference-fails"
+            record["hint"] = causes.environment(reference.get("output") or log_text(log_dir / "reference.log"))
         elif base["passed"]:
             record["status"] = "non-discriminating"
         else:
@@ -873,6 +1044,19 @@ def validate_task(task: Task, settings: Settings, run_id: str = "validate") -> d
         if not STOPPING.is_set():  # a check cut short by a stop proves nothing; run it again next time
             write_json(log_dir / "result.json", record)
         live.unlink(missing_ok=True)
+
+
+def log_text(path: Path, chars: int = 200_000) -> str:
+    """The end of a log, for reading why a step failed."""
+    try:
+        return path.read_text(errors="replace")[-chars:]
+    except OSError:
+        return ""
+
+
+def validation_hint(task_dir: Path) -> str | None:
+    """What the task's check found the sandbox lacking (causes.environment), when it said."""
+    return read_json(task_dir / "validation" / "result.json").get("hint")
 
 
 # Check results that say nothing about the task itself; such a task is checked again.
@@ -931,7 +1115,8 @@ def unstated_name(output: str, task: Task) -> str | None:
 
 def validate_all(tasks: list[Task], settings: Settings, run_id: str, on_result=None) -> None:
     todo = [t for t in tasks if needs_check(t, settings)]
-    in_parallel(todo, lambda t: validate_task(t, settings, run_id), settings.concurrency, run_id, on_result)
+    in_parallel(todo, lambda t: validate_task(t, settings, run_id), settings.concurrency, run_id, on_result,
+                needs_place=lambda job: False)  # checks take no place (see check_and_run)
 
 
 def validation_status(task: Task, settings: Settings | None = None) -> str | None:
@@ -991,28 +1176,101 @@ def lost_trials(job_dir: Path) -> int:
     return sum(lost(json.loads(p.read_text())) for p in (job_dir / "trials").glob("*/result.json"))
 
 
-def pending_trials(tasks: list[Task], models: list[Model], attempts: int, job_dir: Path) -> list[tuple]:
-    """Trials not finished in `job_dir`, or lost to infrastructure, attempt-major, so a stopped run is balanced."""
+def pending_trials(tasks: list[Task], models: list[Model], attempts: int, job_dir: Path, tries: int = 1,
+                   ladder: list[Model] | None = None) -> list[tuple]:
+    """Trials not finished in `job_dir`, lost to infrastructure, or failed with tries left (a stop between
+    tries, or a resume that raised --tries), attempt-major, so a stopped run is balanced. On an escalation run
+    (`ladder`: its models, cheapest first) only each task's next rung (next_rung)."""
+    if ladder:
+        return [(task, model, 1, job_dir / "trials" / trial_name(task, model, 1))
+                for task in tasks if (model := next_rung(task.id, ladder, job_dir, tries))]
     pending = []
     for attempt in range(1, attempts + 1):
         for task in tasks:
             for model in models:
                 path = job_dir / "trials" / trial_name(task, model, attempt)
                 done = path / "result.json"
-                if not done.is_file() or lost(json.loads(done.read_text())):
+                result = json.loads(done.read_text()) if done.is_file() else None
+                if not result or lost(result) or tries_left(result, tries):
                     pending.append((task, model, attempt, path))
     return pending
 
 
-def trial_runner(models: list[Model], settings: Settings, run_id: str):
+def tries_left(result: dict, tries: int) -> bool:
+    """Whether an attempt the model failed may still be tried again under the run's `tries`."""
+    return result.get("outcome") == "failed" and (result.get("try") or 1) < tries
+
+
+# An escalation run sends each task to its cheapest model first, and to the next model up its ladder only when
+# the hidden tests scored the one below as failed, after its tries. One attempt per model.
+
+def escalation_step(ladder: list[str], results: dict[str, dict | None], tries: int) -> str | None:
+    """The model (key) a task goes to next on an escalation run, from what each rung of its `ladder` has
+    finished with so far (`results`, by key); None once its climb is over. Only a scored failure sends it up.
+    A rung not run yet, lost to infrastructure (it waits for a resume to run it again, as on any run), or stopped
+    between its tries with none above it run yet is where it goes. Solved ends the climb, and so does any other
+    attempt that wasn't scored: that is the task's or the verifier's trouble, not the model's (AGENTS.md), so no
+    model above should pay for it."""
+    if any((results.get(key) or {}).get("outcome") == "solved" for key in ladder):
+        return None
+    for i, key in enumerate(ladder):
+        result = results.get(key)
+        if not result or lost(result):
+            return key
+        if result.get("outcome") != "failed":
+            return None
+        if tries_left(result, tries) and not any(results.get(above) for above in ladder[i + 1:]):
+            return key
+    return None
+
+
+def rung_results(task_id: str, ladder: list[str], job_dir: Path) -> dict[str, dict]:
+    """What each rung (model key) of a task's ladder finished with: its result.json, empty if none yet."""
+    return {key: read_json(job_dir / "trials" / f"{task_id}__{key}__1" / "result.json") for key in ladder}
+
+
+def next_rung(task_id: str, ladder: list[Model], job_dir: Path, tries: int = 1) -> Model | None:
+    """The model a task goes to next on an escalation run, from what its rungs finished with in `job_dir`."""
+    keys = [m.key for m in ladder]
+    key = escalation_step(keys, rung_results(task_id, keys, job_dir), tries)
+    return next((m for m in ladder if m.key == key), None)
+
+
+def lost_rungs(task_ids: list[str], ladder: list[Model], job_dir: Path, tries: int = 1) -> int:
+    """How many tasks of an escalation run wait on an attempt lost to infrastructure, which a resume runs again."""
+    keys, count = [m.key for m in ladder], 0
+    for task_id in task_ids:
+        results = rung_results(task_id, keys, job_dir)
+        key = escalation_step(keys, results, tries)
+        count += bool(key and lost(results[key]))
+    return count
+
+
+def climb(job: tuple, result: dict | None, ladder: list[Model], job_dir: Path) -> list[tuple]:
+    """The trial a task goes to once one rung of its ladder has ended: the next model up, only when the hidden
+    tests scored this one as failed (escalation_step), it wasn't the last, and the run isn't stopping."""
+    if not result or STOPPING.is_set() or result.get("outcome") != "failed":
+        return []
+    task, model = job[0], job[1]
+    keys = [m.key for m in ladder]
+    # The next model above this one: a ladder names each model once (escalation_plan), and never this one again.
+    up = next((m for m in ladder[keys.index(model.key) + 1:] if m.key != model.key), None) if model.key in keys else None
+    return [(task, up, 1, job_dir / "trials" / trial_name(task, up, 1))] if up else []
+
+
+def trial_runner(models: list[Model], settings: Settings, run_id: str, tries: int = 1):
     """Runs one pending trial within its model's own limit, and once more if it was lost to something
-    passing (causes.transient). A broken trial is saved, never raised."""
+    passing (causes.transient). A broken trial is saved, never raised.
+
+    A try the model fails (its tests fail, or it gave up or ran out of time) is
+    followed by another from scratch, up to `tries` in all, the same for every model; the first that solves
+    it ends the attempt. A try lost to infrastructure isn't one of them: it keeps the handling above."""
     limits = {m.key: threading.Semaphore(m.max_concurrent or settings.concurrency) for m in models}
 
     def once(job, ready: Ready | None) -> dict:
         task, model, attempt, path = job
         try:
-            return run_trial(task, model, attempt, path, run_id, settings, ready)
+            return run_trial(task, model, attempt, path, run_id, settings, ready, tries)
         except Exception as exc:  # noqa: BLE001 - one broken trial must not stop the run
             result = {"trial": trial_name(task, model, attempt), "task_id": task.id, "model": model.key,
                       "attempt": attempt, "outcome": "invalid", "invalid_reason": "runner-error", "step": "runner",
@@ -1024,16 +1282,24 @@ def trial_runner(models: list[Model], settings: Settings, run_id: str):
                 write_json(path / "result.json", result)
             return result
 
+    def one_try(job, ready: Ready | None) -> dict:
+        result = once(job, ready)
+        if result.get("transient") and not STOPPING.is_set():
+            first = {k: result.get(k) for k in ("invalid_reason", "step", "cause")}
+            print(f"  {result['trial']}: {result['cause']} Trying it once more.", flush=True)
+            result = once(job, None)
+            result["first_try"] = first
+            if result.get("outcome") != "interrupted":
+                write_json(job[3] / "result.json", result)
+        return result
+
     def trial(job, ready: Ready | None = None) -> dict:
         with limits[job[1].key]:
-            result = once(job, ready)
-            if result.get("transient") and not STOPPING.is_set():
-                first = {k: result.get(k) for k in ("invalid_reason", "step", "cause")}
-                print(f"  {result['trial']}: {result['cause']} Trying it once more.", flush=True)
-                result = once(job, None)
-                result["first_try"] = first
-                if result.get("outcome") != "interrupted":
-                    write_json(job[3] / "result.json", result)
+            result = one_try(job, ready)
+            while tries_left(result, tries) and not STOPPING.is_set():
+                print(f"  {result['trial']}: not solved on try {result.get('try') or 1} of {tries}. "
+                      "Trying again from scratch.", flush=True)
+                result = one_try(job, None)
             return result
 
     return trial
@@ -1118,11 +1384,13 @@ def fit(requested: int, free_mb: int | None = None) -> tuple[int, int, int | Non
 
 
 def run(tasks: list[Task], models: list[Model], attempts: int, job_dir: Path, settings: Settings,
-        run_id: str, on_result=None) -> None:
-    """Run every trial not already finished in `job_dir`, a few at a time. Raises Halted if they all fail alike."""
-    pending = pending_trials(tasks, models, attempts, job_dir)
-    in_parallel(pending, trial_runner(models, settings, run_id), settings.concurrency, run_id, on_result,
-                halt=SameFailure())
+        run_id: str, on_result=None, tries: int = 1, ladder: list[Model] | None = None) -> None:
+    """Run every trial not already finished in `job_dir`, a few at a time. Raises Halted if they all fail alike.
+    On an escalation run (`ladder`), each task's next rung, and the one above it whenever a rung doesn't solve it."""
+    pending = pending_trials(tasks, models, attempts, job_dir, tries, ladder)
+    then = (lambda job, result: climb(job, result, ladder, job_dir)) if ladder else None
+    in_parallel(pending, trial_runner(models, settings, run_id, tries), settings.concurrency, run_id, on_result,
+                then=then, halt=SameFailure())
 
 
 class Verdict:
@@ -1144,7 +1412,7 @@ class Verdict:
 
 
 def check_and_run(candidates: list[Task], models: list[Model], attempts: int, job_dir: Path, settings: Settings,
-                  run_id: str, on_checked=None, on_result=None) -> None:
+                  run_id: str, on_checked=None, on_result=None, tries: int = 1, ladder: list[Model] | None = None) -> None:
     """Check the tasks and run the models on each one as soon as its own check passes.
 
     Checks and trials share the run's sandboxes, checks first, so a slow check holds up
@@ -1153,9 +1421,10 @@ def check_and_run(candidates: list[Task], models: list[Model], attempts: int, jo
     a check that doesn't pass deletes it and leaves no result. `on_checked(task, status,
     unchecked)` follows every task, those checked before first; `on_result(result, done,
     total)` every trial, where total counts the trials of tasks that have passed so far.
+    On an escalation run (`ladder`), a task that passes goes to its cheapest model, and up the ladder from there.
     """
     todo = [t for t in candidates if needs_check(t, settings)]
-    trial = trial_runner(models, settings, run_id)
+    trial = trial_runner(models, settings, run_id, tries)
     verdicts = {t.id: Verdict() for t in todo}
     unchecked, trials_done, trials_total = len(candidates), 0, 0
 
@@ -1166,7 +1435,7 @@ def check_and_run(candidates: list[Task], models: list[Model], attempts: int, jo
             on_checked(task, status, unchecked)
         if status != "valid":
             return []
-        trials = pending_trials([task], models, attempts, job_dir)
+        trials = pending_trials([task], models, attempts, job_dir, tries, ladder)
         trials_total += len(trials)
         return trials
 
@@ -1174,7 +1443,7 @@ def check_and_run(candidates: list[Task], models: list[Model], attempts: int, jo
     for task in candidates:
         if task not in todo:
             jobs += [("trial", t) for t in checked(task, validation_status(task, settings))]
-    jobs += [("early", t) for t in pending_trials(todo, models, attempts, job_dir)]
+    jobs += [("early", t) for t in pending_trials(todo, models, attempts, job_dir, tries, ladder)]
 
     def check(task: Task) -> dict:
         status = None
@@ -1199,17 +1468,18 @@ def check_and_run(candidates: list[Task], models: list[Model], attempts: int, jo
         return check(item) if kind == "check" else early(item) if kind == "early" else trial(item)
 
     def then(job, result: dict | None) -> list:
-        nonlocal trials_done
+        nonlocal trials_done, trials_total
         kind, item = job
         if kind == "check":
             checked(item, result["status"])  # its attempts are already queued, as early ones
             return []
         if result is None:  # an early attempt on a task that didn't pass its check
             return []
-        trials_done += 1
+        up = climb(item, result, ladder, job_dir) if ladder else []
+        trials_done, trials_total = trials_done + 1, trials_total + len(up)
         if on_result:
             on_result(result, trials_done, trials_total)
-        return []
+        return [("trial", t) for t in up]
 
     def order(job) -> int:
         kind, item = job
@@ -1219,28 +1489,38 @@ def check_and_run(candidates: list[Task], models: list[Model], attempts: int, jo
         return item[2] + (attempts if kind == "early" and not verdicts[item[0].id].known.is_set() else 0)
 
     # Checks first, then trials attempt by attempt, so a stopped run is left balanced.
-    in_parallel(jobs, work, settings.concurrency, run_id, then=then, order=order, halt=SameFailure())
+    # A check takes no place: attempts set up beside it hold theirs while they wait for it, so it must never wait
+    # behind them.
+    in_parallel(jobs, work, settings.concurrency, run_id, then=then, order=order, halt=SameFailure(),
+                needs_place=lambda job: job[0] != "check")
 
 
 def in_parallel(jobs: list, work, workers: int, run_id: str, on_result=None, *, then=None, order=None,
-                halt=None) -> None:
+                halt=None, needs_place=lambda job: True) -> None:
     """`work` on each job, `workers` at a time; `on_result(result, done, total)` as each lands.
 
     `then(job, result)` may return more jobs to do. They wait behind the others, unless
     `order` (a sort key) puts them sooner. Once `halt(result)` gives a reason, nothing more
     starts: the work in flight finishes, then Halted says that reason. Ctrl-C, or Stop on the
     page, drops what hasn't finished and removes the run's sandboxes, so the work in flight
-    fails fast instead of being waited for.
+    fails fast instead of being waited for. Hosted, each job for which `needs_place(job)` holds one of
+    the page's places for attempts while it works (slots.py), shared fairly with the other runs.
     """
     waiting, running, done, total, halted = list(jobs), {}, 0, len(jobs), None
     pool = ThreadPoolExecutor(max_workers=workers)
+
+    def placed(job):  # hosted, every run on the page shares the places for attempts (slots.py)
+        if not needs_place(job):
+            return work(job)
+        with slots.hold("attempts", run_id, STOPPING.is_set) as held:
+            return work(job) if held else None
     try:
         while (waiting and not halted) or running:
             if order:
                 waiting.sort(key=order)
             while waiting and len(running) < workers and not halted:
                 job = waiting.pop(0)
-                running[pool.submit(work, job)] = job
+                running[pool.submit(placed, job)] = job
             finished, _ = wait(running, return_when=FIRST_COMPLETED)
             for future in finished:
                 job, result = running.pop(future), future.result()
@@ -1270,11 +1550,13 @@ def cleanup(run_id: str) -> list[str]:
 
 def rejudge(job_dir: Path, tasks_dir: Path, judge: Panel, *, concurrency: int = DEFAULT_CONCURRENCY,
             force: bool = False) -> list[dict]:
-    """Grade finished attempts again with these judges, without re-running any agent.
+    """Review finished attempts again with these judges, without re-running any agent.
 
-    Skips attempts already graded by the same judges and prompt version unless
+    Skips attempts already reviewed by the same judges and prompt version unless
     `force`. Attempts that never reached the judge (setup, provider or verifier errors,
-    empty diffs) are left as they are.
+    empty diffs) are left as they are. The hidden tests decide each outcome: an attempt
+    graded when the judges' verdict counted too, or made invalid by their error, gets the
+    outcome its tests give.
     """
     def one(trial_dir: Path) -> dict | None:
         path = trial_dir / "result.json"
@@ -1288,10 +1570,14 @@ def rejudge(job_dir: Path, tasks_dir: Path, judge: Panel, *, concurrency: int = 
         if not force and old.get("model") == judge.name and old.get("prompt_version") == judge_mod.PROMPT_VERSION:
             return None
         before = result["outcome"]
-        verdict, result["outcome"], result["invalid_reason"] = judge_attempt(
+        verdict = judge_attempt(
             judge, load_task(tasks_dir / result["task_id"]), patch_path.read_text(errors="replace"), result["tests"],
             (trial_dir / "verifier.log").read_text(errors="replace"), trial_dir)
         result["judge"] = verdict
+        result["outcome"] = "solved" if result["tests"].get("passed") else "failed"
+        result["invalid_reason"] = None
+        for key in ("step", "cause", "log", "transient"):  # what an invalid attempt said of itself
+            result.pop(key, None)
         write_json(path, result)
         return {"trial": result["trial"], "before": before, "after": result["outcome"],
                 "reason": verdict.get("reason") or verdict.get("error")}

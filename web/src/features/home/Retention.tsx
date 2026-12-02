@@ -6,23 +6,14 @@ import type { AppState } from "@/lib/types";
 const COMPANIES: Record<string, string> = { baseten: "Baseten", anthropic: "Anthropic", openai: "OpenAI" };
 const MODELS: Record<string, string> = { baseten: "open models", anthropic: "Claude", openai: "GPT" };
 
-/** "A", "A and B", "A, B and C". */
-function joined(words: string[]) {
+export function joined(words: string[]) {
   return words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}`;
 }
 
-/**
- * Zero data retention, said plainly on the hosted page and on your own: what pr-eval keeps (a run's report, never
- * a transcript or a log of what was sent), and which providers keep nothing. Baseten's Model APIs never keep
- * anything; Anthropic and OpenAI keep nothing only under an agreement on the key's organization, which the page
- * can't see from the key, so it says so only for providers its admins name (PR_EVAL_ZDR_PROVIDERS). The judges
- * read every answer whichever models you pick, so a judge outside zero data retention is named.
- */
-/** What the block says, worked out from the page's state: what pr-eval keeps, then what the providers keep. */
 export function retention(state: AppState) {
   const r = state.retention;
   if (!r) return null;
-  const hosted = state.github.sign_in;
+  const hosted = state.github.hosted;
   const knowledge = (state.site ?? SITE) === "knowledge";
   const outside = r.providers.filter((p) => !r.zdr.includes(p));
   const names = (ps: string[]) => joined(ps.map((p) => COMPANIES[p] ?? p));
@@ -37,7 +28,7 @@ export function retention(state: AppState) {
   const kept = r.zdr.includes("baseten") ? "Open models run on Baseten Model APIs, which keep nothing. " : "";
   const models = joined(outside.map((p) => MODELS[p] ?? p));
   const judges = r.judges_outside.length
-    ? ` The ${joined(r.judges_outside)} ${r.judges_outside.length > 1 ? "judges read" : "judge reads"} every answer, whichever models you pick.`
+    ? ` The ${joined(r.judges_outside)} ${r.judges_outside.length > 1 ? "judges read" : "judge reads"} every ${knowledge ? "answer, whichever models you pick" : "attempt when the LLM judges are on"}.`
     : "";
   const theirs = hosted
     ? `${kept}${models} calls fall under ${joined(outside.map((p) => `${COMPANIES[p] ?? p}'s`))} own retention.${judges}`

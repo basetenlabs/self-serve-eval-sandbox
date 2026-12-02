@@ -24,22 +24,26 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import config, judge, knowledge, report, runner, runtime, tasks
+from . import commands, config, judge, knowledge, report, runner, runtime, tasks
 from .config import ROOT
-from .rundir import now, write_json
+from .rundir import ACCESS, now, read_json, write_json
 
 DEFAULT_JOBS = ROOT / "jobs"
-DEFAULT_MODELS = ["claude-opus", "deepseek-v4.1-flash", "glm-5.3"]
+DEFAULT_MODELS = ["claude-opus", "deepseek-v4.1-flash", "glm-5.4"]
 # Models no longer offered, and the one that replaced each. A past run keeps the models it ran with (run.json
 # holds them, labels and prices included), so its report reads as before; a new run, or a resumed one, can't
 # name them, and Run again puts the replacement in the form.
-RETIRED = {"glm-5.3-fast": "glm-5.3", "deepseek-v4.1-flash-1017-fast": "deepseek-v4.1-flash"}
+RETIRED = {"glm-5.3-fast": "glm-5.3", "deepseek-v4.1-flash-1017-fast": "deepseek-v4.1-flash", "kimi-k3": "kimi-k3.1-pro"}
 DEFAULT_LIMIT = 10
+# Tries per attempt: a try the model fails is run again from scratch, up to this many in all, and the attempt is
+# solved if any try solves it. Every model gets the same. Runs from before tries were recorded had one.
+DEFAULT_TRIES = 3
 ACTIVE = ("collecting", "checking", "running")
+# An escalation run (--escalate, "Cheapest model first" on the page) climbs from its cheapest model up.
+ESCALATE_NEEDS = "Cheapest model first needs at least two different models: pick another one."
 # An attempt's transcript: the agent's log, its condensed trace, the model proxy's log and the prompt.
-# Zero data retention deletes all but the proxy's log once the attempt is graded (rundir.forget). A transcript kept
-# with PR_EVAL_KEEP_TRANSCRIPTS=1, or from an earlier version, on a private repository goes
-# PR_EVAL_PRIVATE_RETENTION_DAYS after its run ends (unset: kept); its report and each attempt's result stay.
+# A run on a private repository loses these PR_EVAL_PRIVATE_RETENTION_DAYS after it ends (unset: kept);
+# its report and each attempt's result stay.
 TRANSCRIPTS = ("agent.jsonl", "agent.stderr", "trace.json", "proxy.log", "prompt.md")
 
 # Why a task was left out, in words: the check runs before any model, so none of these is a model's fault.
@@ -69,8 +73,8 @@ class Request:
     max_lines: int = tasks.DEFAULT_MAX_LINES
     task_ids: list[str] | None = None  # exactly these task folders instead
     quick: bool = False  # the quick sample: every PR in configs/quick_tasks.toml
-    knowledge: bool = False  # knowledge-work tasks instead of pull requests (knowledge.py)
-    knowledge_tasks: str | None = None  # their file; None: configs/knowledge_tasks.toml
+    knowledge: bool = False
+    knowledge_tasks: str | None = None
 
     def describe(self) -> str:
         if self.knowledge:
@@ -99,10 +103,12 @@ class Job:
     def save(self) -> None:
         write_json(self.path / "run.json", self.meta)
 
-    def status(self, phase: str, detail: str = "") -> None:
+    def status(self, phase: str, detail: str = "", step: str | None = None) -> None:
         if phase not in ACTIVE:  # while this run still reads as going, so no new run starts on files being deleted
             release_private(self)
-        self.meta["status"] = {"phase": phase, "detail": detail, "pid": os.getpid(), "updated_at": now()}
+        # `step` names a part of the phase the page tells apart: "commands", working out how to install and test
+        self.meta["status"] = {"phase": phase, "detail": detail, "pid": os.getpid(), "updated_at": now(),
+                               **({"step": step} if step else {})}
         self.save()
         if detail:
             print(detail, flush=True)
@@ -127,7 +133,7 @@ def repo_of(task_id: str) -> str:
 def run_repos(meta: dict) -> list[str]:
     """The repositories a run names or has tasks from."""
     request = meta.get("request") or {}
-    if request.get("knowledge"):  # its tasks are documents in a file, not repositories
+    if request.get("knowledge"):
         return []
     named = [*(request.get("repos") or []), *(request.get("pulls") or {})]
     ids = [*(meta.get("candidates") or []), *(meta.get("tasks") or []), *(request.get("task_ids") or [])]
@@ -183,7 +189,8 @@ def expire_transcripts(jobs_dir: Path) -> None:
             continue
         if (status.get("updated_at") or meta.get("created_at") or "") > cutoff:  # ISO times in UTC sort as text
             continue
-        found = [f for name in TRANSCRIPTS for f in path.parent.glob(f"trials/*/{name}")]
+        found = [f for name in TRANSCRIPTS for pattern in (f"trials/*/{name}", f"trials/*/{runner.TRIES}/*/{name}")
+                 for f in path.parent.glob(pattern)]
         repos = run_repos(meta)
         if not found or not any(answers.setdefault(r.lower(), private(r)) for r in repos):
             continue
@@ -256,7 +263,7 @@ def delete_private(found: dict[str, list[Path]], jobs_dir: Path, skip: Path | No
 
 def private(repo: str) -> bool:
     # The sample's repositories are public, as configured. Asking GitHub could fail (the hosted page's
-    # anonymous requests hit its rate limit) and delete the quick sample's tasks, which then need a GitHub sign-in.
+    # anonymous requests hit its rate limit) and delete the quick sample's tasks, which then need collecting again.
     if repo.lower() in {r.lower() for quick in (True, False) for r in tasks.sample(quick)}:
         return False
     try:
@@ -278,13 +285,12 @@ def public_to_anyone(repo: str) -> bool:
 
 
 def preflight(model_keys: list[str], judge_choice: str = "default",
-              models_config: Path = config.DEFAULT_MODELS, *, judges_checked: bool = False,
-              ) -> tuple[list[config.Model], config.Panel | None]:
+              models_config: Path = config.DEFAULT_MODELS) -> tuple[list[config.Model], config.Panel | None]:
     """The models and judges for a run, or SystemExit saying what is missing.
 
-    `judge_choice` is "default" for the configured panel, "none" for tests only, or one
-    judge's model id or label to grade with that judge alone. `judges_checked` doesn't ask the
-    judges' providers again: the page checked them a moment before it started the run.
+    `judge_choice` is "default" for the configured panel less the judges that can't run here
+    (judges_here: none at all when no judge has a key), "none" for the hidden tests alone, or one
+    judge's model id or label for that judge alone. The judges only review: the tests decide.
     """
     catalog, judge = config.load(models_config)
     if retired := [k for k in model_keys if k in RETIRED and k not in catalog]:
@@ -297,28 +303,206 @@ def preflight(model_keys: list[str], judge_choice: str = "default",
         config.credential_env(model)  # fail now, not inside every container
     if judge_choice == "none":
         return models, None
-    if judge_choice != "default":
-        judge = judge.only(judge_choice)
-    if not judges_checked and (problem := judge.problem()):
+    if judge_choice == "default":
+        return models, judges_here(judge)
+    judge = judge.only(judge_choice)  # asked for by name, so it must run
+    if problem := judge.problem():
         raise SystemExit(problem)
     return models, judge
 
 
+def judges_here(panel: config.Panel) -> config.Panel | None:
+    """The panel less each judge that can't run here: no key for its provider (Judge.needs), or a key that
+    can't use its model (Judge.problem). The chair goes with its key, and the judges left then decide
+    together. Says whom it left out; None when no judge is left, so the run is scored on its tests alone."""
+    here = panel.available()
+    cannot = [j for j in here.judges if j.problem()] if here else []
+    here = here.without(cannot) if here else None
+    if gone := [j for j in panel.judges if not here or j not in here.judges]:
+        print(f"Judges left out, as they can't run here: {', '.join(j.name for j in gone)}. "
+              + (f"{here.label} {'review' if len(here.judges) > 1 else 'reviews'} each attempt." if here
+                 else "The hidden tests alone score this run."), flush=True)
+    return here
+
+
+# What one judge's answer counts in an estimate before any run measured it: above the measured means
+# (about $0.01 to $0.04 an answer), as a missing measure shouldn't read as cheap.
+JUDGE_ANSWER_COST = 0.05
+
+
+def judges_offer(panel: config.Panel, *, hosted: bool = False, measured: dict[str, float] | None = None) -> dict:
+    """What the page's LLM judges switch shows, from the same panel and keys `pr-eval run` uses: whether
+    judges can review a run started now, which, who has the final word, one short line saying so, and
+    what their review of one attempt costs (`measured`: USD per answer by judge model, from earlier runs).
+    Off when no judge has a key here. Asks nothing over the network. Hosted, it never names a variable."""
+    lacking = {j.model: j.needs() for j in panel.judges}  # as Panel.available() reads it, each asked once
+    gone = [j for j in panel.judges if lacking[j.model]]
+    here = panel.without(gone)
+    if not here:
+        needs = list(dict.fromkeys(lacking[j.model] for j in gone))
+        note = ("No judge is configured." if not needs else "No judge has a key here." if hosted
+                else "No judge can run here without "
+                + (needs[0] if len(needs) == 1 else f"{', '.join(needs[:-1])} or {needs[-1]}") + ".")
+    else:
+        note = (f"{here.label} {'review' if len(here.judges) > 1 else 'reviews'} each attempt beside its tests"
+                + (f"; {here.chair.name} has the final word." if here.chair and len(here.judges) > 1 else "."))
+        if gone:
+            note += " Left out: " + ", ".join(j.name if hosted else f"{j.name} (no {lacking[j.model]})" for j in gone) + "."
+    answers = [*here.judges, *([here.chair] if here.chair else [])] if here else []  # the chair answers twice
+    cost = sum((measured or {}).get(j.model, JUDGE_ANSWER_COST) for j in answers)
+    return {"on": here is not None, "judges": [j.name for j in here.judges] if here else [],
+            "chair": here.chair.name if here and here.chair else None,
+            "left_out": [j.name for j in gone], "note": note, "cost_per_attempt": round(cost, 4)}
+
+
+def per_try(s: dict) -> dict:
+    """A model's cost, time and solve rate per try from its summary in a report, and what an attempt of up to
+    DEFAULT_TRIES tries comes to. A report from before tries were recorded has one try per attempt."""
+    tries = s.get("tries") or s["valid"]
+    cost = s.get("cost_per_try", s["cost_per_attempt"])
+    seconds = s.get("median_seconds_per_try", s.get("median_seconds"))
+    rate = (s.get("solved") or 0) / tries if tries else None
+    expected = expected_tries(rate, DEFAULT_TRIES)
+    return {"cost_per_attempt": cost * expected, "seconds_per_attempt": None if seconds is None else seconds * expected,
+            "tries_per_attempt": expected, "cost_per_try": cost, "solve_rate": rate}
+
+
+def expected_tries(solve_rate: float | None, tries: int) -> float:
+    """How many tries an attempt of up to `tries` takes on average: each one after the first runs only when
+    every try before it failed. Without a solve rate to go by, all of them."""
+    if solve_rate is None:
+        return float(tries)
+    return sum((1 - solve_rate) ** n for n in range(tries))
+
+
+def borrowed(found: dict[str, dict], catalog: dict[str, config.Model]) -> dict[str, dict]:
+    """A model with no runs yet takes the cost and time per attempt of the first of its `estimate_from` models that
+    has them, the cost scaled by the two models' output price."""
+    for key, m in catalog.items():
+        if key in found:
+            continue
+        for base in (catalog[k] for k in m.estimate_from if k in catalog and k in found):
+            mine, theirs = m.rate_for(m.model), base.rate_for(base.model)
+            if not mine or not theirs or not theirs.get("output"):
+                continue
+            ratio = mine["output"] / theirs["output"]
+            scale = lambda e, r=ratio: {**e, "cost_per_attempt": e["cost_per_attempt"] * r,
+                                        **({"cost_per_try": e["cost_per_try"] * r} if "cost_per_try" in e else {})}
+            source = found[base.key]
+            found[key] = {**scale(source), "by_scope": {k: scale(v) for k, v in source["by_scope"].items()}}
+            break
+    return found
+
+
+def scope(repos) -> str:
+    """A set of repositories as the estimates key their figures: a large repository costs far more per attempt."""
+    return ",".join(sorted({r.lower() for r in repos}))
+
+
+def request_scope(request: Request) -> str:
+    """The repositories a run of `request` covers, as scope() keys them."""
+    if request.task_ids:
+        return scope(repo_of(t) for t in request.task_ids)
+    return scope(request.named() or tasks.sample(request.quick))
+
+
+def measured(job_dirs: list[Path]) -> tuple[dict[str, dict], dict[str, float]]:
+    """Cost and time per attempt for each model, from the most recent of these runs (newest first) that has them,
+    and from the most recent over each set of repositories (`by_scope`). Measured per try, then counted for an
+    attempt of up to DEFAULT_TRIES tries (see expected_tries). Also what one answer of each judge model cost in
+    the most recent run it answered in. One read of each report."""
+    found: dict[str, dict] = {}
+    judges: dict[str, float] = {}
+    for job_dir in job_dirs:
+        meta = read_json(job_dir / "run.json")
+        data = read_json(job_dir / "report.json")
+        # By repositories, the quick sample's too: its set of repositories changes over time.
+        where = scope(repo_of(t) for t in meta.get("tasks") or [])
+        # An escalation run's cheapest model ran every task, but the ones above it only those it failed, the
+        # hard ones: their figures would overstate them. Only the first model's count.
+        first = ((meta.get("escalation") or {}).get("ladder") or [None])[0]
+        for key, s in (data.get("summary") or {}).items():
+            if meta.get("kind") == "knowledge" or (meta.get("escalation") and key != first):
+                continue
+            if s.get("valid") and s.get("cost_per_attempt") is not None:
+                each = per_try(s)
+                found.setdefault(key, {**each, "by_scope": {}})["by_scope"].setdefault(where, each)
+        for model, each in (data.get("judging") or {}).items():
+            if each.get("answers"):
+                judges.setdefault(model, each["cost_usd"] / each["answers"])
+    return found, judges
+
+
+def cost_estimates(jobs_dir: Path, catalog: dict[str, config.Model]) -> dict[str, dict]:
+    """Each model's cost and time per attempt as the page shows them: measured in the runs under `jobs_dir`,
+    newest first, else borrowed. A model with neither has no entry."""
+    def latest(d: Path) -> str:  # ISO times in UTC sort as text
+        meta = read_json(d / "run.json")
+        return max(meta.get("created_at") or "", (meta.get("status") or {}).get("updated_at") or "")
+    runs = [d for d in jobs_dir.iterdir() if (d / "run.json").is_file() and not read_json(d / ACCESS).get("smoke")] \
+        if jobs_dir.is_dir() else []
+    return borrowed(measured(sorted(runs, key=latest, reverse=True))[0], catalog)
+
+
+def token_price(model: config.Model) -> tuple[float, float]:
+    """A model's price per million output tokens, then input tokens; a model without a price sorts last."""
+    rate = model.rate_for(model.model) or {}
+    return rate.get("output", float("inf")), rate.get("input", float("inf"))
+
+
+def ladder(models: list[config.Model], estimates: dict[str, dict],
+           where: str = "") -> tuple[list[config.Model], dict[str, float | None]]:
+    """An escalation run's models by what an attempt of each is expected to cost, cheapest first, and the cost per
+    attempt the page shows for each (None where it shows none). The order goes by the figures for these
+    repositories (`where`, a scope()) when every model has one, else by the figures over every run when every
+    model has one, else by token price. Figures are never mixed with prices: they don't compare."""
+    def figure(m: config.Model, scoped: bool) -> float | None:
+        each = estimates.get(m.key) or {}
+        return ((each.get("by_scope") or {}).get(where) or {}).get("cost_per_attempt") if scoped \
+            else each.get("cost_per_attempt")
+    shown = {m.key: figure(m, True) if figure(m, True) is not None else figure(m, False) for m in models}
+    for scoped in ((True, False) if where else (False,)):
+        costs = {m.key: figure(m, scoped) for m in models}
+        if all(c is not None for c in costs.values()):
+            return sorted(models, key=lambda m: (costs[m.key], token_price(m))), shown
+    return sorted(models, key=token_price), shown
+
+
+def escalation_plan(models: list[config.Model], request: Request, jobs_dir: Path = DEFAULT_JOBS,
+                    models_config: Path = config.DEFAULT_MODELS) -> dict:
+    """An escalation run's ladder for its run.json, so a resume keeps the order: its models' keys, cheapest first
+    (see ladder), and the cost per attempt the page showed for each when it started, which its report uses for a
+    model the run never reached."""
+    catalog, _ = config.load(models_config)
+    models = list({m.key: m for m in models}.values())  # a model named twice is one rung
+    order, costs = ladder(models, cost_estimates(jobs_dir, {**catalog, **{m.key: m for m in models}}),
+                          request_scope(request))
+    return {"ladder": [m.key for m in order], "cost_per_attempt": costs}
+
+
 def new_job(request: Request, models: list[config.Model], judge: config.Panel | None, *, attempts: int = 1,
-            name: str | None = None, jobs_dir: Path = DEFAULT_JOBS, image: str = runner.DEFAULT_IMAGE,
-            tasks_dir: Path = tasks.DEFAULT_TASKS, region: str = "us-pdx-1") -> Job:
+            tries: int = DEFAULT_TRIES, name: str | None = None, jobs_dir: Path = DEFAULT_JOBS, image: str = runner.DEFAULT_IMAGE,
+            tasks_dir: Path = tasks.DEFAULT_TASKS, region: str = "us-pdx-1", harness: str = runner.pi.NAME,
+            escalation: dict | None = None) -> Job:
+    """A new run's folder and run.json. `escalation` (escalation_plan) makes it an escalation run: its models
+    in the ladder's order, cheapest first, and one attempt each."""
     run_id = name or default_name(request)
     path = jobs_dir / run_id
     if (path / "run.json").exists():
         raise SystemExit(f"{path} exists: pass --resume {path} to finish it, or choose another --name")
+    if escalation:  # each model once, in the ladder's order
+        models = sorted({m.key: m for m in models}.values(), key=lambda m: escalation["ladder"].index(m.key))
+        attempts = 1
     path.mkdir(parents=True, exist_ok=True)  # the page makes it first, for the run's log
-    # A knowledge-work run asks each model's API directly: no Claude Code, no sandboxes, no image.
     where = ({"kind": "knowledge", "harness": "api", "harness_version": None, "backend": "api"} if request.knowledge else
-             {"harness": "claude-code", "harness_version": None, "backend": "baseten", "image": image, "region": region})
+             {"harness": harness, "harness_version": None, "backend": "baseten", "image": image, "region": region})
+    panel = judge.as_dict() if judge else None
+    if panel and request.knowledge:
+        panel["review"] = False
     write_json(path / "run.json", {
         "run_id": run_id, "created_at": now(), "request": asdict(request), **where,
-        "attempts": attempts, "models": [m.as_dict() for m in models],
-        "judge": judge.as_dict() if judge else None,
+        "attempts": attempts, "tries": 1 if request.knowledge else tries, "models": [m.as_dict() for m in models],
+        "judge": panel, **({"escalation": escalation} if escalation else {}),
         "tasks": [], "tasks_dir": str(tasks_dir.resolve()), "host": platform.platform()})
     return Job(path)
 
@@ -336,10 +520,14 @@ def find_tasks(request: Request, tasks_dir: Path, on_progress=None) -> list[task
         return tasks.discover(tasks_dir, request.task_ids)
     if request.repos or request.pulls:
         wanted = {repo: request.prs for repo in request.repos} | request.pulls
-        paths = [path for repo, prs in wanted.items() for path in tasks.collect(
-            repo, tasks_dir, prs=prs, limit=request.limit or DEFAULT_LIMIT, since=request.since,
-            setup=request.setup, test=request.test, language=request.language, max_lines=request.max_lines,
-            on_progress=on_progress)]
+        paths = []
+        for repo, prs in wanted.items():
+            setup, test = request.setup, request.test
+            if not (setup or test) and (kept := commands.saved(repo)) and not commands.curated(repo):
+                setup, test = kept["setup"], kept["test"]  # what an earlier run worked out
+            paths += tasks.collect(repo, tasks_dir, prs=prs, limit=request.limit or DEFAULT_LIMIT, since=request.since,
+                                   setup=setup, test=test, language=request.language, max_lines=request.max_lines,
+                                   on_progress=on_progress)
         return [tasks.load(p) for p in paths]
     paths = [path for repo, prs in tasks.sample(request.quick).items() for path in tasks.collect(repo, tasks_dir, prs=prs)]
     found = sorted((tasks.load(p) for p in paths), key=lambda t: t.meta["task"]["merged_at"])
@@ -348,16 +536,18 @@ def find_tasks(request: Request, tasks_dir: Path, on_progress=None) -> list[task
     return tasks.spread(found, request.limit, repo=lambda t: t.meta["task"]["repo"])
 
 
-def restore_tasks(ids: list[str], tasks_dir: Path, request: dict) -> list[tasks.Task]:
-    """A resumed run's tasks, collected again where they were deleted with their private repository."""
+def restore_tasks(ids: list[str], tasks_dir: Path, request: dict, used: dict | None = None) -> list[tasks.Task]:
+    """A resumed run's tasks, collected again where they were deleted with their private repository, with
+    the commands the run used (`used`, by repository: settle_commands)."""
     missing: dict[str, list[int]] = {}
     for task_id in ids:
         number = task_id.rsplit("-", 1)[-1]
         if "__" in task_id and number.isdigit() and not (tasks_dir / task_id / "task.toml").is_file():
             missing.setdefault(repo_of(task_id), []).append(int(number))
     for repo, prs in missing.items():
-        tasks.collect(repo, tasks_dir, prs=prs, setup=request.get("setup"), test=request.get("test"),
-                      language=request.get("language"))
+        known = next((c for r, c in (used or {}).items() if r.lower() == repo.lower()), {})
+        tasks.collect(repo, tasks_dir, prs=prs, setup=known.get("setup") or request.get("setup"),
+                      test=known.get("test") or request.get("test"), language=request.get("language"))
     return tasks.discover(tasks_dir, ids)
 
 
@@ -366,15 +556,17 @@ def execute(job: Job, models: list[config.Model], settings: runner.Settings) -> 
     if job.meta.get("kind") == "knowledge":
         return execute_knowledge(job, models, settings)
     tasks_dir = Path(job.meta.get("tasks_dir") or tasks.DEFAULT_TASKS)
-    attempts = job.meta.get("attempts", 1)
+    attempts, tries = job.meta.get("attempts", 1), job.meta.get("tries", 1)
+    ladder = rungs(job.meta, models)
     try:
         restore_execution(job.meta, settings)
         fit_memory(job, settings)
         resumed = bool(job.meta.get("tasks") and job.meta.get("checked", True))  # after the check: the same tasks
         if resumed:
-            selected = restore_tasks(job.meta["tasks"], tasks_dir, job.meta.get("request") or {})
+            selected = restore_tasks(job.meta["tasks"], tasks_dir, job.meta.get("request") or {}, job.meta.get("commands"))
         elif job.meta.get("candidates"):  # resumed while checking: the same pull requests
-            candidates = restore_tasks(job.meta["candidates"], tasks_dir, job.meta.get("request") or {})
+            candidates = restore_tasks(job.meta["candidates"], tasks_dir, job.meta.get("request") or {},
+                                       job.meta.get("commands"))
         else:
             request = Request(**job.meta.get("request") or {})
             job.status("collecting", f"Finding merged pull requests in {request.describe()}")
@@ -387,11 +579,12 @@ def execute(job: Job, models: list[config.Model], settings: runner.Settings) -> 
             if len(check(job, selected, settings)) != len(selected):
                 raise SystemExit("The original task set no longer passes validation; start a new run.")
             start_running(job, models, settings)
-            runner.run(selected, models, attempts, job.path, settings, job.id, on_result=progress_printer(job))
+            runner.run(selected, models, attempts, job.path, settings, job.id, on_result=progress_printer(job), tries=tries,
+                       ladder=ladder)
         else:
-            check_and_run(job, candidates, models, settings)
+            check_and_run(job, settle_commands(job, candidates, settings), models, settings)
         path = report.build(job.path)
-        lost = runner.lost_trials(job.path)
+        lost = runner.lost_rungs(job.meta["tasks"], ladder, job.path, tries) if ladder else runner.lost_trials(job.path)
         job.status("done", f"Finished. Report: {path}" + (
             f". {lost} attempt(s) were lost to sandbox, setup or provider problems, not the models; "
             f"run them again with: pr-eval run --resume {job.path}" if lost else ""))
@@ -415,12 +608,10 @@ def execute(job: Job, models: list[config.Model], settings: runner.Settings) -> 
 
 
 def execute_knowledge(job: Job, models: list[config.Model], settings: runner.Settings) -> int:
-    """A knowledge-work run: every model answers every task through its API, the judges grade each answer,
-    and the report counts the answers they pass. A resumed run asks again only what has no graded answer."""
     try:
         request = job.meta.get("request") or {}
         sample = knowledge.only(knowledge.load(Path(request.get("knowledge_tasks") or knowledge.DEFAULT_TASKS)),
-                                request.get("task_ids"))  # --task: just those tasks
+                                request.get("task_ids"))
         job.meta.update(tasks=[t.id for t in sample.tasks], checked=True)
         start_running(job, models, settings)
         knowledge.run(sample, models, job.meta.get("attempts", 1), job.path, settings.judge, settings.concurrency,
@@ -441,6 +632,31 @@ def execute_knowledge(job: Job, models: list[config.Model], settings: runner.Set
     except Exception as exc:
         job.status("failed", f"{type(exc).__name__}: {exc}")
         raise
+
+
+def settle_commands(job: Job, candidates: list[tasks.Task], settings: runner.Settings) -> list[tasks.Task]:
+    """Each named repository's install and test commands, before any of its PRs is checked: given, or worked
+    out (commands.settle), and recorded in run.json. The samples' tasks carry their own."""
+    request = job.meta.get("request") or {}
+    done = job.meta.setdefault("commands", {})
+    found = {t.id: t for t in candidates}
+    for repo in dict.fromkeys([*(request.get("repos") or []), *(request.get("pulls") or {})]):
+        mine = [t for t in candidates if t.meta["task"]["repo"].lower() == repo.lower()]
+        if not mine or repo in done:  # resumed: worked out before it stopped
+            continue
+        done[repo], settled = commands.settle(
+            job.path, repo, mine, settings, job.id, setup=request.get("setup"), test=request.get("test"),
+            status=lambda text: job.status("collecting", text, step="commands"),
+            progress=lambda record, repo=repo: shown_setup(job, repo, record))
+        found |= {t.id: t for t in settled}
+        job.save()
+    return [found[t.id] for t in candidates]
+
+
+def shown_setup(job: Job, repo: str, record: dict) -> None:
+    """Keep how working out a repository's commands is going in run.json, where the page reads it."""
+    job.meta.setdefault("setup", {})[repo] = record
+    job.save()
 
 
 def fit_memory(job: Job, settings: runner.Settings) -> None:
@@ -474,10 +690,32 @@ def collecting(job: Job):
 
 
 def start_running(job: Job, models: list[config.Model], settings: runner.Settings) -> None:
-    attempts = job.meta.get("attempts", 1)
-    job.status("running", f"Running {len(job.meta['tasks'])} tasks x {len(models)} models"
-                          + (f" x {attempts} attempts" if attempts > 1 else ""))
+    job.status("running", f"Running {plan_line(job.meta, models)}")
     report.build(job.path)
+
+
+def plan_line(meta: dict, models: list[config.Model]) -> str:
+    """The tasks and models of a run for its status line: every task on every model, or on an escalation run
+    the cheapest model first and then each one above it."""
+    if ladder := rungs(meta, models):
+        return (f"{len(meta['tasks'])} tasks on the cheapest model first ("
+                + ", then ".join(m.label for m in ladder) + ")" + times(meta))
+    return f"{len(meta['tasks'])} tasks x {len(models)} models" + times(meta)
+
+
+def rungs(meta: dict, models: list[config.Model]) -> list[config.Model] | None:
+    """An escalation run's models in its ladder's order, cheapest first; None for a run that sends every task to
+    every model."""
+    if not (plan := meta.get("escalation")):
+        return None
+    found = {m.key: m for m in models}
+    return [found[key] for key in plan["ladder"] if key in found]
+
+
+def times(meta: dict) -> str:
+    """How many attempts each task and model gets, and tries each attempt, for the status line."""
+    attempts, tries = meta.get("attempts", 1), meta.get("tries", 1)
+    return (f" x {attempts} attempts" if attempts > 1 else "") + (f", up to {tries} tries each" if tries > 1 else "")
 
 
 def check_and_run(job: Job, candidates: list[tasks.Task], models: list[config.Model],
@@ -501,31 +739,46 @@ def check_and_run(job: Job, candidates: list[tasks.Task], models: list[config.Mo
         job.meta["checked"] = True
         leave_out(job, statuses)
         if job.meta["tasks"]:
-            attempts = job.meta.get("attempts", 1)
-            job.status("running", f"All checked. Running {len(job.meta['tasks'])} tasks x {len(models)} models"
-                                  + (f" x {attempts} attempts" if attempts > 1 else ""))
+            job.status("running", f"All checked. Running {plan_line(job.meta, models)}")
         else:
             job.save()
 
     runner.check_and_run(candidates, models, job.meta.get("attempts", 1), job.path, settings, job.id,
-                         on_checked=checked, on_result=progress_printer(job))
+                         on_checked=checked, on_result=progress_printer(job), tries=job.meta.get("tries", 1),
+                         ladder=rungs(job.meta, models))
     if not job.meta["tasks"]:
-        raise SystemExit(none_passed(len(candidates), statuses))
+        for repo, used in (job.meta.get("commands") or {}).items():
+            if used.get("source") == "saved":  # they may have gone stale: the next run works them out afresh
+                commands.keep(repo, None)
+        raise SystemExit(none_passed(len(candidates), statuses, job.meta.get("left_out_hints"), given(job)))
 
 
-def none_passed(count: int, statuses: dict[str, str | None]) -> str:
-    """Why a run has nothing to run: its most common reason, in words."""
-    reasons = [left_out_why(s) for s in statuses.values() if s != "valid"]
+def given(job: Job) -> bool:
+    """Whether the run was started with install or test commands of its own."""
+    request = job.meta.get("request") or {}
+    return bool(request.get("setup") or request.get("test"))
+
+
+def none_passed(count: int, statuses: dict[str, str | None], hints: dict[str, str] | None = None,
+                given: bool = False) -> str:
+    """Why a run has nothing to run: its most common reason, in words, and what to do about it."""
+    hints = hints or {}
+    left = [(s, hints.get(t)) for t, s in statuses.items() if s != "valid"]
+    reasons = [s for s, _ in left]
     common = max(set(reasons), key=reasons.count) if reasons else None
+    said = {h for s, h in left if s == common and h}  # what the sandbox lacked, when those PRs agree on it
+    why = left_out_why(common, said.pop() if len(said) == 1 else None) if common else None
+    advice = ("If installing failed, fix the install and test commands, or leave them empty so the run works "
+              "them out." if given else "If installing failed, give the install and test commands (--setup, --test).")
     return (f"None of the {count} pull requests passed the check" + (f" ({reasons.count(common)} because: "
-            f"{common.rstrip('.')})" if common else "") + ". If installing failed, give the install and test commands "
-            "(--setup, --test).")
+            f"{why.rstrip('.')})" if why else "") + ". " + advice)
 
 
-def left_out_why(status: str | None) -> str:
-    """A check's status in words: why its task was left out."""
+def left_out_why(status: str | None, hint: str | None = None) -> str:
+    """A check's status in words: why its task was left out, and what the sandbox lacked when its log said."""
     status = status or "not checked"
-    return LEFT_OUT.get(status) or status.removeprefix("sandbox-error: ")
+    why = LEFT_OUT.get(status) or status.removeprefix("sandbox-error: ")
+    return f"{why}: {hint}" if hint else why
 
 
 def check(job: Job, candidates: list[tasks.Task], settings: runner.Settings) -> list[tasks.Task]:
@@ -541,7 +794,7 @@ def check(job: Job, candidates: list[tasks.Task], settings: runner.Settings) -> 
     kept = [t for t in candidates if statuses[t.id] == "valid"]
     leave_out(job, statuses)
     if not kept:
-        raise SystemExit(none_passed(len(candidates), statuses))
+        raise SystemExit(none_passed(len(candidates), statuses, job.meta.get("left_out_hints"), given(job)))
     return kept
 
 
@@ -549,6 +802,9 @@ def leave_out(job: Job, statuses: dict[str, str | None]) -> None:
     # A resumed run checks only the tasks it kept, so the ones left out before stay left out.
     earlier = {t: s for t, s in job.meta.get("left_out", {}).items() if t not in statuses}
     job.meta["left_out"] = earlier | {t: s for t, s in statuses.items() if s != "valid"}
+    tasks_dir = Path(job.meta.get("tasks_dir") or tasks.DEFAULT_TASKS)
+    hints = {t: h for t in job.meta["left_out"] if (h := runner.validation_hint(tasks_dir / t))}
+    job.meta["left_out_hints"] = {**(job.meta.get("left_out_hints") or {}), **hints}
     if job.meta["left_out"]:
         print(f"leaving out {len(job.meta['left_out'])} task(s) that failed the check (a setup problem, "
               f"not a model's): {', '.join(job.meta['left_out'])}")
@@ -562,11 +818,13 @@ def progress_printer(job: Job):
         nonlocal last_build
         cost = (result.get("agent") or {}).get("cost_usd")
         reason = f" ({result['invalid_reason']})" if result.get("invalid_reason") else ""
+        reason += f" on try {result['try']}" if (result.get("try") or 1) > 1 else ""
         print(f"[{done}/{total}] {result['trial']}: {result['outcome']}{reason}"
               + (f" ${cost:.3f}" if cost is not None else "")
               + (f": {result['cause']}" if result.get("cause") else ""), flush=True)
-        if not job.meta.get("harness_version") and (version := (result.get("agent") or {}).get("claude_code_version")):
-            job.meta["harness_version"] = version  # the image's Claude Code, as its first agent reported it
+        agent = result.get("agent") or {}
+        if not job.meta.get("harness_version") and (version := agent.get("harness_version") or agent.get("claude_code_version")):
+            job.meta["harness_version"] = version  # the image's coding agent, as its first attempt reported it
             job.save()
         if time.monotonic() - last_build > 30:
             last_build = time.monotonic()
@@ -583,10 +841,14 @@ def rebuild_quietly(job: Job) -> None:
 
 
 def restore_execution(meta: dict, settings: runner.Settings) -> None:
-    """Keep resumed work on its original image, region and sandbox size."""
+    """Keep resumed work on its original coding agent, image, region and sandbox size."""
     if meta.get("backend") != "baseten" or not meta.get("image"):
         raise SystemExit("This run's sandboxes ran somewhere pr-eval no longer uses (trials run on Baseten Sandboxes "
                          "now), so it can't be resumed: start a new run on the same pull requests instead.")
+    # Every run records its harness; one from before Pi ran Claude Code.
+    settings.harness = meta.get("harness") or runner.CLAUDE_CODE
+    if settings.harness not in runner.HARNESSES:
+        raise SystemExit(f"This run's coding agent ({settings.harness}) isn't one pr-eval runs any more.")
     settings.image = meta["image"]
     settings.region = meta.get("region", "us-pdx-1")
     # Disk grows with memory, so a resume never shrinks the run's sandboxes; a larger --memory raises them.
@@ -625,13 +887,18 @@ def resumed_models(meta: dict, requested: list[str] | None) -> tuple[list[str], 
     return have + added, added
 
 
-def resumed_judge(meta: dict, choice: str) -> str:
-    """The judge a resumed run started with, unless --judge names one, so a tests-only run stays tests only."""
-    if choice != "default" or "judge" not in meta:
+def resumed_judge(meta: dict, choice: str | None) -> str:
+    """The judge a resumed run started with, unless --judge was given, so a tests-only run stays tests only
+    and a judged one keeps its judges."""
+    if choice is not None:
         return choice
+    if "judge" not in meta:  # a run from before judges were recorded: the panel graded it
+        return "default"
     judge = meta["judge"]
     if not judge:
         return "none"
+    if judge.get("choice"):  # how it asked: the available judges, or one by name
+        return judge["choice"]
     if "panel" not in judge:  # a run from before judge panels: its single judge
         return judge["model"]
     return "default" if judge.get("chair") else judge["panel"][0]["model"]

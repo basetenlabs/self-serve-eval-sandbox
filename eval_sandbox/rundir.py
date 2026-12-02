@@ -21,9 +21,6 @@ OVER_LIMIT = "over_limit.txt"
 # by when they were spent. Unlike the report, it keeps attempts that ended invalid or were stopped,
 # every judge, and attempts a resume runs again, each time they ran.
 SPEND_LEDGER = "spend.jsonl"
-# An attempt's transcript: the prompt it was given, the agent's log, its condensed trace, and a knowledge-work
-# answer's own copy. Zero data retention: none of it outlasts grading (config.KEEP_TRANSCRIPTS keeps it, on your
-# own machine). The attempt's result.json, which the report is built from, stays.
 TRANSCRIPT = ("prompt.md", "agent.jsonl", "agent.stderr", "trace.json", "answer.md")
 _ledger_lock = threading.Lock()
 
@@ -63,7 +60,6 @@ def charge(trial_dir: Path, kind: str, model: str, usd: float | None) -> None:
 
 
 def forget(trial_dir: Path) -> None:
-    """Delete an attempt's transcript once it's graded, unless pr-eval runs with PR_EVAL_KEEP_TRANSCRIPTS=1."""
     if config.KEEP_TRANSCRIPTS:
         return
     for name in TRANSCRIPT:

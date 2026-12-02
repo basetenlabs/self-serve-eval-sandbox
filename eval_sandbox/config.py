@@ -34,6 +34,8 @@ class Model:
     # Models whose past runs estimate this one's cost and time until it has its own: the first with a run counts.
     estimate_from: list[str] = field(default_factory=list)
     maker: str | None = None  # a closed model's maker, for the report's "Anthropic's Claude Opus 5.5"
+    # For a model Pi's catalog doesn't list yet: {context_window, max_tokens}, what Pi needs to run it.
+    pi: dict | None = None
 
     def price(self, usage: dict[str, dict]) -> float | None:
         """USD for Claude Code's per-model usage, priced from our own table.
@@ -114,6 +116,15 @@ class Judge:
     def api_key(self) -> str | None:
         return os.environ.get(self.api_key_env) if self.api_key_env else None
 
+    def needs(self) -> str | None:
+        """What this judge lacks here to run at all, in a word or two (its key, or Claude Code), else None.
+        Asks nothing over the network, so the page can say it on every look."""
+        if self.provider == "anthropic":
+            if not claude_credential():
+                return "ANTHROPIC_API_KEY"
+            return None if shutil.which("claude") else "Claude Code"
+        return None if self.api_key else self.api_key_env
+
     def summary(self) -> dict:
         return {"model": self.model, "label": self.name, "provider": self.provider, "effort": self.effort}
 
@@ -127,12 +138,12 @@ class Judge:
         if self.provider == "anthropic":
             if not shutil.which("claude"):
                 return (f"the {self.name} judge runs through Claude Code: install it "
-                        "(npm install -g @anthropic-ai/claude-code), or pass --judge none to score on tests only")
+                        "(npm install -g @anthropic-ai/claude-code), or pass --judge none to score on tests alone")
             if not claude_credential():
                 return f"the {self.name} judge needs a Claude credential: {CLAUDE_CREDENTIAL_HELP}"
             return None
         if not self.api_key:
-            return f"the {self.name} judge needs {self.api_key_env}; set it, or pass --judge none to score on tests only"
+            return f"the {self.name} judge needs {self.api_key_env}; set it, or pass --judge none to score on tests alone"
         cannot = (f"the key in {self.api_key_env} can't use the judge model {self.model}"
                   "{}; use a key that can, or change its [[judge.panel]] entry in configs/models.toml")
         request = urllib.request.Request(f"{self.base_url}/models", headers={"authorization": f"Bearer {self.api_key}"})
@@ -148,9 +159,13 @@ class Judge:
 
 @dataclass
 class Panel:
-    """The judges, each grading every attempt on its own, and the chair that turns their verdicts into one."""
+    """The judges, each reviewing every attempt on its own, and the chair that turns their verdicts into one.
+    Their review sits beside the hidden tests, which alone decide whether an attempt is solved."""
     judges: list[Judge]
-    chair: Judge | None = None  # None when one judge's verdict is final
+    chair: Judge | None = None  # None: the judges' own verdict stands when they agree (judge.grade)
+    # How the run asked for them, so a resume asks the same way: "default" (the configured panel, less any
+    # judge with no key here), or one judge's model id. None for a panel made some other way.
+    choice: str | None = None
 
     @property
     def name(self) -> str:
@@ -175,12 +190,28 @@ class Panel:
         """A panel of just one of these judges, named by model id or label."""
         for judge in [*self.judges, *([self.chair] if self.chair else [])]:
             if model in (judge.model, judge.label):
-                return Panel([judge])
+                return Panel([judge], choice=judge.model)
         raise SystemExit(f"no judge {model!r}; the panel has {', '.join(j.model for j in self.judges)}")
 
+    def without(self, gone: list[Judge]) -> Panel | None:
+        """This panel less the judges in `gone`. The chair stays if it does and has others' reviews to weigh;
+        without it the judges left decide together (judge.together). None when no judge is left."""
+        judges = [j for j in self.judges if j not in gone]
+        if not judges:
+            return None
+        return Panel(judges, self.chair if self.chair in judges and len(judges) > 1 else None, self.choice or "default")
+
+    def available(self) -> Panel | None:
+        """The judges whose provider has a key here (Judge.needs), asking nothing over the network: with only a
+        Claude key, the Claude judge alone. None when no judge can run here."""
+        return self.without([j for j in self.judges if j.needs()])
+
     def as_dict(self) -> dict:
+        # "review": the judges' verdict is a review beside the hidden tests. A run recorded without it is from
+        # before then, when solved also needed the judges' pass; its report still says so.
         return {"model": self.name, "label": self.label, "panel": [j.summary() for j in self.judges],
-                "chair": self.chair.summary() if self.chair else None}
+                "chair": self.chair.summary() if self.chair else None, "review": True,
+                **({"choice": self.choice} if self.choice else {})}
 
 
 def load(path: Path = DEFAULT_MODELS) -> tuple[dict[str, Model], Panel]:
@@ -255,23 +286,18 @@ def credential_env(model: Model) -> dict[str, str]:
 # (docker/proxy.py, docker/jail.py), puts the real key on each request to the provider.
 # Which header carries each credential, and how.
 API_KEYS = {"baseten": "BASETEN_API_KEY", "openai": "OPENAI_API_KEY"}
-
-# ---------- Zero data retention ----------
-# pr-eval logs no prompts, documents, code or model output, and keeps no transcripts: an attempt's prompt,
-# the agent's log and its trace go once the attempt is graded, and a run keeps only its report.
-# PR_EVAL_KEEP_TRANSCRIPTS=1 keeps them, to debug on your own machine; the hosted page never sets it.
+KEY_HEADERS = {"OPENAI_API_KEY": ("Authorization", "Bearer {}"),
+               "BASETEN_API_KEY": ("Authorization", "Bearer {}"),
+               "ANTHROPIC_API_KEY": ("X-Api-Key", "{}"),
+               "CLAUDE_CODE_OAUTH_TOKEN": ("Authorization", "Bearer {}")}
+PROVIDER_URLS = {"anthropic": "https://api.anthropic.com", "baseten": BASETEN_URL,
+                 "openai": "https://api.openai.com/v1"}
 KEEP_TRANSCRIPTS = os.environ.get("PR_EVAL_KEEP_TRANSCRIPTS", "").strip() == "1"
-# What a provider keeps is up to the account behind the key. Baseten's Model APIs keep no inputs or outputs,
-# whoever's key it is (docs.baseten.co/inference/model-apis/overview). Anthropic and OpenAI keep none only under
-# a zero data retention agreement on the key's organization, which pr-eval can't see from the key: name the
-# providers whose keys have one in PR_EVAL_ZDR_PROVIDERS, e.g. "anthropic,openai".
 ZDR_PROVIDERS = frozenset({"baseten"} | {name.strip().lower() for name in
                                          os.environ.get("PR_EVAL_ZDR_PROVIDERS", "").split(",") if name.strip()})
 
 
 def company(provider: str, base_url: str = "") -> str:
-    """Whose servers a model or a judge runs on: "anthropic", "baseten", "openai", or the endpoint's host.
-    A judge's `provider` says only how it is called ("openai" is any Chat Completions endpoint)."""
     if provider == "anthropic" or not base_url:
         return provider
     host = (urllib.parse.urlsplit(base_url).hostname or "").lower()
@@ -279,15 +305,7 @@ def company(provider: str, base_url: str = "") -> str:
 
 
 def no_store(base_url: str) -> dict:
-    """OpenAI's APIs can keep a response to show it again later: never, from pr-eval. Other endpoints don't
-    take the field."""
     return {"store": False} if company("openai", base_url) == "openai" else {}
-KEY_HEADERS = {"OPENAI_API_KEY": ("Authorization", "Bearer {}"),
-               "BASETEN_API_KEY": ("Authorization", "Bearer {}"),
-               "ANTHROPIC_API_KEY": ("X-Api-Key", "{}"),
-               "CLAUDE_CODE_OAUTH_TOKEN": ("Authorization", "Bearer {}")}
-PROVIDER_URLS = {"anthropic": "https://api.anthropic.com", "baseten": BASETEN_URL,
-                 "openai": "https://api.openai.com/v1"}
 
 
 def placeholder() -> str:

@@ -8,14 +8,17 @@ import { Tip } from "@/components/ui/tooltip";
 import { fillAgain } from "@/features/home/NewRun";
 import { Results, TaskDrawer, Tasks } from "@/features/report/ReportView";
 import { post, useReport } from "@/lib/api";
+import { commandsSource } from "@/lib/commands";
 import { plural, when } from "@/lib/format";
 import { href, type Route } from "@/lib/hooks";
+import { escalationHeadline, inLadder, labelsOf } from "@/lib/escalation";
 import { ordered, palette } from "@/lib/models";
 import { isKnowledge } from "@/lib/kind";
 import { pipeline } from "@/lib/stages";
 import { takeaway } from "@/lib/stats";
 import type { AppState, Run } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { useReportView } from "@/lib/view";
 import { LivePanel } from "./LivePanel";
 import { Pipeline } from "./Pipeline";
 
@@ -26,6 +29,8 @@ export function RunPage({ id, tab, task, state, go, hurry }: {
   // report.json is rewritten as attempts finish; fetch it again whenever the count moves.
   const version = run ? `${run.progress.done}|${run.phase}|${run.report}` : null;
   const { report } = useReport(run?.report ? id : null, version);
+  // The results tab's Simple or Detailed view, shared with the standalone report.
+  const [view, setView] = useReportView();
 
   if (!state) return <Surface><div className="bt-skeleton h-96" aria-busy /></Surface>;
   if (!run) {
@@ -41,21 +46,22 @@ export function RunPage({ id, tab, task, state, go, hurry }: {
 
   const active = isActive(run.phase);
   const current = tab === "results" || tab === "tasks" || tab === "board" ? tab : active || !run.report ? "board" : "results";
-  const models = ordered(run.models);
+  const models = inLadder(run.models, run.ladder); // cheapest first on an escalation run
   const colors = palette(models);
   // An open task lives in the address, so a link can point straight at one attempt's trace.
   const open = (taskId: string | null) => go({ page: "run", id, tab: current, task: taskId ?? undefined }, true);
   const finished = report ? new Set(report.trials.map((t) => t.task_id)) : null;
+  // The headline: the paired verdict, with its cost line under it.
   const t = report?.trials.length ? takeaway(ordered(report.models), report.summary, report) : null;
-  // Knowledge work's headline: how much cheaper or faster, with who solved what under it. The subline's sentences
-  // wrap as units, so a model name never splits across lines ("Claude Opus / 5.5").
-  // Coding work's: the paired verdict, with its cost line under it.
-  const sentence = !t ? null : isKnowledge(report?.run)
+  // Cheapest model first: what the cheapest solved, how many the ones above it took, and what that saved.
+  const climbed = report?.trials.length && report.escalation ? escalationHeadline(report.escalation, labelsOf(report.models)) : null;
+  const lines = climbed ?? (t?.verdict ? { head: t.verdict.head, cost: t.verdict.cost } : null);
+  const sentence = t && isKnowledge(report?.run)
     ? <>{t.headline}{t.subline && <span className="mt-2 block text-[16px] text-body">
       {t.subline.split(/(?<=\.)\s+/).map((s, i) => <span key={i} className="mr-[0.3em] inline-block">{s}</span>)}</span>}</>
-    : t.verdict
-      ? <>{t.verdict.head}{t.verdict.cost && <span className="mt-2 block text-[16px] text-body">{t.verdict.cost}</span>}</>
-      : t.sentence;
+    : lines
+      ? <>{lines.head}{lines.cost && <span className="mt-2 block text-[16px] text-body">{lines.cost}</span>}</>
+      : t?.sentence ?? null;
   const board = <TabsTrigger value="board">{active ? "Live" : "Board"}</TabsTrigger>;
   const results = <TabsTrigger value="results" disabled={!run.report}>Results</TabsTrigger>;
   return (
@@ -78,7 +84,7 @@ export function RunPage({ id, tab, task, state, go, hurry }: {
             {report && current === "board" && <TaskDrawer report={report} taskId={task ?? null} onClose={() => open(null)} />}
           </TabsContent>
           <TabsContent value="results">
-            {report ? <Results report={report} onOpen={open} /> : <Loading />}
+            {report ? <Results report={report} onOpen={open} view={view} onView={setView} /> : <Loading />}
             {report && current === "results" && <TaskDrawer report={report} taskId={task ?? null} onClose={() => open(null)} />}
           </TabsContent>
           <TabsContent value="tasks">{report ? <Tasks report={report} openId={task ?? null} onOpen={open} /> : <Loading />}</TabsContent>
@@ -112,7 +118,8 @@ function RunHeader({ run, state, sentence, hurry, go }: {
     go({ page: "home" });
     requestAnimationFrame(() => document.getElementById("new-run")?.scrollIntoView());
   };
-  const vs = ordered(run.models).map((m) => m.label).join(" vs ");
+  const vs = run.ladder?.length ? `Cheapest first: ${inLadder(run.models, run.ladder).map((m) => m.label).join(" → ")}`
+    : ordered(run.models).map((m) => m.label).join(" vs ");
   const knowledge = isKnowledge(run);
   const reportUrl = run.report ? `/${run.report.replace(/^\//, "")}` : null;
   return (
@@ -126,7 +133,7 @@ function RunHeader({ run, state, sentence, hurry, go }: {
             knowledge ? "Judges vs checklist" : run.judged === false ? "Hidden tests only" : "Hidden tests + judges", when(run.started), run.owner ? `By ${run.owner}` : null]} />
           <div className="mt-4 flex flex-wrap items-center gap-3">
             <h1 className="ev-title">{run.title}</h1>
-            <PhaseBadge phase={run.phase} className="mt-1" />
+            <PhaseBadge phase={run.phase} step={run.step} className="mt-1" />
           </div>
           {/* A live run says what it's doing; its takeaway so far, once attempts finish, sits under that. */}
           {active && (
@@ -175,6 +182,7 @@ function now(run: Run): string {
   const step = pipeline(run).find((s) => s.state === "now")?.key;
   const { done, total } = run.progress;
   const sofar = total ? ` ${done} of ${total} ${isKnowledge(run) ? "answers" : "attempts"} finished.` : "";
+  if (run.step === "commands" && run.detail) return run.detail.replace(/\.?$/, ".");
   if (isKnowledge(run)) {
     if (step === "find") return "Loading the tasks and their documents.";
     if (step === "code") return `Models answering, one API call each.${sofar}`;
@@ -194,12 +202,29 @@ function RunNotes({ run }: { run: Run }) {
   let line: string | null = null;
   if (run.phase === "stopped") line = `Stopped${p.total ? ` with ${p.done} of ${p.total} ${unit}s finished` : ""}.${run.read_only ? "" : " Resume to carry on where it left off."}`;
   else if (run.phase === "done" && run.resumable) line = `${plural(run.lost, unit)} ${run.lost === 1 ? "was" : "were"} lost to ${knowledge ? "provider or judge" : "sandbox, setup or provider"} problems, not the models.${run.read_only ? "" : ` Resume runs ${run.lost === 1 ? "it" : "them"} again.`}`;
-  else if (run.phase === "collecting" || run.phase === "failed" || (run.phase === "checking" && !k.total)) line = run.detail;
-  if (!line && !run.left_out.length && !run.note && !run.log) return null;
+  // While a repository's commands are worked out, the Setup panel on the board says what's happening.
+  else if ((run.phase === "collecting" && run.step !== "commands") || run.phase === "failed" || (run.phase === "checking" && !k.total)) line = run.detail;
+  const used = Object.entries(run.commands ?? {});
+  if (!line && !run.left_out.length && !run.note && !run.log && !used.length) return null;
   return (
     <div className="mt-8 border-t border-lightGrey2">
       {line && <Note label={run.phase === "failed" ? "Failed" : "Status"}>{line}</Note>}
       {run.note && <Note label="Note">{run.note}</Note>}
+      {used.length > 0 && (
+        <Note label="Commands">
+          <div className="grid gap-3">
+            {used.map(([repo, c]) => (
+              <div key={repo} className="grid gap-1">
+                <span>{used.length > 1 ? `${repo}: ` : ""}{commandsSource(c)}</span>
+                <span className="label-xs text-muted-foreground">Install</span>
+                <code className="ev-code break-all">{c.setup}</code>
+                <span className="label-xs text-muted-foreground">Test</span>
+                <code className="ev-code break-all">{c.test}</code>
+              </div>
+            ))}
+          </div>
+        </Note>
+      )}
       {run.left_out.length > 0 && (
         <Note label="Left out">
           <details className="ev-details">

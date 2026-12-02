@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useFocusCount } from "./hooks";
 import type { AppState, Favorite, PullList, RepoInfo, Report, Trace } from "./types";
 
 // The page polls quickly while a run is going and slowly otherwise. Every action goes through
@@ -35,8 +34,6 @@ export const repoInfo = (name: string, signal?: AbortSignal) =>
 export function usePulls(repo: string | null, numbers?: number[], count?: number, words?: string) {
   const url = repo ? `/api/prs?repo=${encodeURIComponent(repo)}${numbers?.length ? `&numbers=${numbers.join(",")}` : ""}${count ? `&count=${count}` : ""}${words ? `&q=${encodeURIComponent(words)}` : ""}` : null;
   const [got, setGot] = useState<{ url: string; repo: string; list: PullList } | null>(null);
-  // Back from adding the repository to the GitHub App: look again.
-  const focused = useFocusCount(!!(got && got.url === url && got.list.install));
   useEffect(() => {
     if (!url) return;
     const abort = new AbortController();
@@ -46,7 +43,7 @@ export function usePulls(repo: string | null, numbers?: number[], count?: number
       .catch((e) => ({ error: e instanceof Error ? e.message : String(e) }) as PullList)
       .then((list) => { if (!abort.signal.aborted) setGot({ url, repo: repo!, list }); });
     return () => abort.abort();
-  }, [url, repo, focused]);
+  }, [url, repo]);
   const list = got && got.url === url ? got.list : null;
   // While a longer list of the same repository loads, the shorter one stays on screen.
   const shown = list ?? (got && got.repo === repo && !got.list.error ? got.list : null);
@@ -88,6 +85,17 @@ export function useTrace(runId: string, trial: string, enabled: boolean) {
   return trace;
 }
 
+/** Hosted, the page's own address when this one isn't it (an old preview link): the same view there. */
+export function movedTo(origin: string | null | undefined, here: Pick<Location, "origin" | "pathname" | "search" | "hash">): string | null {
+  let home: string;
+  try {
+    home = new URL(origin ?? "").origin; // as location.origin writes it, so the two compare
+  } catch {
+    return null;
+  }
+  return home.startsWith("https://") && here.origin !== home ? home + here.pathname + here.search + here.hash : null;
+}
+
 /** The page's state; `viewing` names the run on screen, so its board comes along even when it isn't the latest. */
 export function useAppState(viewing?: string) {
   const [state, setState] = useState<AppState | null>(null);
@@ -101,6 +109,8 @@ export function useAppState(viewing?: string) {
     window.clearTimeout(timer.current);
     try {
       const next = await getJSON<AppState>(`/api/state${run.current ? `?run=${encodeURIComponent(run.current)}` : ""}`);
+      const moved = movedTo(next.origin, window.location);
+      if (moved) return window.location.replace(moved);
       setState(next);
       setError(null);
       fast.current = next.busy;

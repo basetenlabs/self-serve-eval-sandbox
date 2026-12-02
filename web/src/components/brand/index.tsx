@@ -85,10 +85,11 @@ export function ModelName({ label, swatch, className, sub }: { label: string; sw
   );
 }
 
-/** Pink delta chip: the one comparison number per metric, Black Beausite on the Pink base. */
+/** Pink delta chip: the one comparison number per metric, Black Beausite on the Pink base. The base keeps its colour
+ *  in the dark theme, so the chip stays light inside (as the skill's Base fills do) and its text stays Black. */
 export function DeltaChip({ children, className }: { children: React.ReactNode; className?: string }) {
   return (
-    <span className={cn("inline-flex items-center bg-delta px-2 py-0.5 text-[16px] leading-6 font-normal whitespace-nowrap text-black", className)}>
+    <span className={cn("inline-flex items-center bg-delta px-2 py-0.5 text-[16px] leading-6 font-normal whitespace-nowrap text-black scheme-light", className)}>
       {children}
     </span>
   );
@@ -119,8 +120,10 @@ const PHASES: Record<string, { label: string; variant: "live" | "default" | "war
 export const isActive = (phase: Phase) => phase === "collecting" || phase === "checking" || phase === "running";
 
 /** A run's phase as a status badge with its word; live phases carry a pulsing square. */
-export function PhaseBadge({ phase, className }: { phase: Phase; className?: string }) {
-  const p = PHASES[phase] ?? { label: phase, variant: "default" as const };
+/** The run's phase; a run still finding PRs that has moved on to working out a repository's commands says so. */
+export function PhaseBadge({ phase, step, className }: { phase: Phase; step?: string | null; className?: string }) {
+  const p = phase === "collecting" && step === "commands" ? { label: "Setting up", variant: "live" as const }
+    : PHASES[phase] ?? { label: phase, variant: "default" as const };
   return (
     <Badge variant={p.variant} className={className}>
       {isActive(phase) ? <LiveDot /> : null}

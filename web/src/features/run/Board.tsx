@@ -3,9 +3,9 @@ import { Swatch } from "@/components/brand";
 import { External } from "@/components/brand/icons";
 import { Tip } from "@/components/ui/tooltip";
 import { clock, secondsSince, usd } from "@/lib/format";
-import type { Swatch as SwatchT } from "@/lib/models";
 import { isKnowledge } from "@/lib/kind";
-import { CHECK, failReason, isFinal, isLive, stageOf, STEPS, stepIndex, type Tone } from "@/lib/stages";
+import { INK_BLACK, type Swatch as SwatchT } from "@/lib/models";
+import { CHECK, failReason, isFinal, isLive, judgeReview, stageOf, STEPS, stepIndex, type Tone } from "@/lib/stages";
 import type { BoardRow, Cell, Model, Run } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -33,7 +33,7 @@ export function Board({ run, models, colors, now, onOpen }: { run: Run; models: 
   const b = run.board!;
   const active = run.phase === "collecting" || run.phase === "checking" || run.phase === "running";
   const judged = run.judged !== false;
-  const knowledge = isKnowledge(run); // knowledge-work tasks have no check: every task runs
+  const knowledge = isKnowledge(run);
   // PRs that failed the check sink to the bottom, so the attempts stay together at the top.
   const rows = [...b.rows].sort((x, y) => Number(x.check.stage === "left-out") - Number(y.check.stage === "left-out"));
   const cell = (row: BoardRow, m: Model) => {
@@ -99,7 +99,7 @@ export function Board({ run, models, colors, now, onOpen }: { run: Run; models: 
 }
 
 function PullTitle({ row }: { row: BoardRow }) {
-  if (!row.repo) { // a knowledge-work task: its title and category
+  if (!row.repo) {
     return (
       <div className="min-w-0">
         <div className="truncate text-[14px]" title={row.title}>{row.title}</div>
@@ -119,7 +119,7 @@ function PullTitle({ row }: { row: BoardRow }) {
             <span className="truncate">{row.repo}#{row.pr}</span><External />
           </a>
         ) : <span className="truncate">{row.repo}#{row.pr}</span>}
-        {row.lines ? <span className="shrink-0">±{row.lines}</span> : null}
+        {row.lines ? <span className="shrink-0">{row.size ? `${row.size} ` : ""}±{row.lines}</span> : null}
       </div>
     </div>
   );
@@ -145,7 +145,6 @@ function CheckCell({ row, now, active }: { row: BoardRow; now: number; active: b
 function AttemptCell({ c, swatch, now, judged, knowledge }: { c: Cell; swatch?: SwatchT; now: number; judged: boolean; knowledge: boolean }) {
   const info = stageOf(c.stage, knowledge) ?? { label: c.stage, tone: "idle" as Tone };
   const live = isLive(c.stage);
-  // A knowledge-work answer has two steps, answering then judging.
   const step = knowledge ? (c.stage === "judge" ? 1 : 0) : stepIndex(c.stage);
   const { className, style } = toneStyle(info.tone, swatch);
   const steps = knowledge ? 2 : judged ? STEPS.length : STEPS.length - 1;
@@ -159,21 +158,30 @@ function AttemptCell({ c, swatch, now, judged, knowledge }: { c: Cell; swatch?: 
       </div>
     );
   } else if (c.stage === "solved" || c.stage === "failed") {
-    const line = [c.seconds != null ? clock(c.seconds) : null, c.cost != null ? usd(c.cost) : null].filter(Boolean).join(" · ");
+    // Time and cost of every try; which try ended it, from the second on.
+    const line = [c.seconds != null ? clock(c.seconds) : null, c.cost != null ? usd(c.cost) : null, c.try ? `try ${c.try}` : null].filter(Boolean).join(" · ");
     sub = <div className="mt-0.5 truncate font-mono text-[12px]" title={line}>{line}</div>;
   } else if (c.stage === "invalid") {
     sub = <div className="mt-0.5 truncate text-[12px]" title={c.reason || undefined}>{c.reason || "infrastructure"}</div>;
+  } else if (c.stage === "cheaper" || c.stage === "not-needed") {
+    // Cheapest model first: why this model hasn't run, under a short label.
+    const why = c.stage === "cheaper" ? "for a cheaper model" : "a cheaper one solved it";
+    sub = <div className="mt-0.5 truncate text-[12px]" title={why}>{why}</div>;
   }
   const glyph = c.stage === "solved" ? "✓ " : c.stage === "failed" ? "✕ " : c.stage === "invalid" ? "! " : "";
+  // The judges' review sits beside the tests' outcome, in their gold: it never changes it.
+  const review = !knowledge && (c.stage === "solved" || c.stage === "failed") ? judgeReview(c) : null;
   const cell = (
     <div key={c.stage} className={cn("flex h-12 animate-fade flex-col justify-center px-2.5", className)} style={style}>
       <div className="flex items-center justify-between gap-2">
-        <span className="label-xs truncate">{glyph}{failReason(c) ?? info.label}</span>
+        <span className="label-xs truncate">{glyph}{failReason(c) ?? (c.stage === "cheaper" ? "Waiting" : info.label)}{live && c.try ? ` · try ${c.try}` : ""}</span>
         {live && c.started_at && <span className="num font-mono text-[12px]">{clock(secondsSince(c.started_at, now))}</span>}
+        {review && <span className="ev-judge-mark" aria-label={review.text}>{review.glyph}</span>}
       </div>
       {sub}
     </div>
   );
+  if (review) return <Tip content={review.text}>{cell}</Tip>;
   return c.stage === "invalid" ? <Tip content={knowledge ? "Lost to provider or judge trouble, not the model. Resume asks again." : "Lost to setup, sandbox or provider trouble, not the model. Resume runs it again."}>{cell}</Tip> : cell;
 }
 
@@ -185,7 +193,7 @@ export function BoardLegend({ judged, knowledge }: { judged: boolean; knowledge?
   return (
     <div className="flex flex-wrap items-center gap-x-5 gap-y-2" aria-label="Each attempt's steps">
       {items.map(([tone, label], i) => {
-        const { className, style } = toneStyle(tone, { fill: "var(--color-green)", ink: "var(--color-black)", tint: "var(--color-lightGreen)" });
+        const { className, style } = toneStyle(tone, { fill: "var(--color-green)", ink: INK_BLACK, tint: "var(--color-lightGreen)" });
         return (
           <span key={tone} className="inline-flex items-center gap-2 text-[12px] text-muted-foreground">
             <span className={cn("size-3.5", className)} style={style} />

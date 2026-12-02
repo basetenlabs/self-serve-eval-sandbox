@@ -1,10 +1,10 @@
-"""The knowledge-work sample and what its judges read."""
-
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
-from eval_sandbox import knowledge
+from eval_sandbox import knowledge, pipeline
+from eval_sandbox.config import Judge, Panel
 
 
 class KnowledgeTest(unittest.TestCase):
@@ -53,6 +53,22 @@ class KnowledgeTest(unittest.TestCase):
                             '[[tasks]]\nid = "a__b"\ntitle = "x"\ncategory = "y"\nrequest = "r"\nchecklist = ["c"]\n')
             with self.assertRaises(SystemExit):
                 knowledge.load(path)
+
+
+    def test_a_knowledge_run_has_one_try_and_its_judges_decide(self):
+        with tempfile.TemporaryDirectory() as d:
+            meta = pipeline.new_job(pipeline.Request(knowledge=True), [], Panel([Judge(model="j")]), tries=3, name="k",
+                                    jobs_dir=Path(d)).meta
+        self.assertEqual((meta["kind"], meta["backend"], meta["harness"], meta["tries"]), ("knowledge", "api", "api", 1))
+        self.assertIs(meta["judge"]["review"], False)
+
+    def test_knowledge_runs_dont_price_coding_attempts(self):
+        with tempfile.TemporaryDirectory() as d:
+            run = Path(d) / "k"
+            run.mkdir()
+            (run / "run.json").write_text(json.dumps({"kind": "knowledge", "tasks": ["k__a"]}))
+            (run / "report.json").write_text(json.dumps({"summary": {"m": {"valid": 2, "cost_per_attempt": 0.01}}}))
+            self.assertEqual(pipeline.measured([run])[0], {})
 
 
 if __name__ == "__main__":

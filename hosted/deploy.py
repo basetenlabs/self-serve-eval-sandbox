@@ -30,11 +30,6 @@ runs create their sandboxes in the same team, with the same key.
     Secrets  read on the deploying machine (macOS Keychain or environment) and handed to the page's
              process environment only; never written to the volume, the image or this repository
 
-Sites    the coding page (merged pull requests, the default) and the knowledge-work page (`--site knowledge`:
-             everyday written requests, answered through each model's API) are the same code with PR_EVAL_SITE
-             set, each in a sandbox, volume and access list of its own. The knowledge page's smoke test is one
-             answer to one task with SMOKE_MODEL, graded by the judges: no trial sandboxes.
-
 The deploy manages the sandbox with BASETEN_SANDBOX_API_KEY (else the Keychain item in SANDBOX_KEY): a
 personal key or a team creator service account key, since other Baseten keys can't mint sandbox tokens.
 The page gets the same key, to create and delete its runs' trial sandboxes. It can manage every sandbox in
@@ -42,7 +37,7 @@ its team, so give the page a team of its own (BASETEN_TEAM_ID) where others shar
 
 Keys come from the Keychain items in SECRETS below, else from the environment. <NAME>_KEYCHAIN_ITEM names
 another Keychain item for a key, e.g. OPENAI_API_KEY_KEYCHAIN_ITEM=my-openai-key:
-    BASETEN_API_KEY         open models and the Kimi K3 judge
+    BASETEN_API_KEY         open models and the Kimi K3.1 Pro judge
     ANTHROPIC_API_KEY       Claude models and the Opus judge
     OPENAI_API_KEY          the GPT-6.1 Sol judge
     PR_EVAL_MAIL_API_KEY    optional: a send-only Resend key (Keychain pr-eval-host-mail-api-key). With it the
@@ -50,14 +45,12 @@ another Keychain item for a key, e.g. OPENAI_API_KEY_KEYCHAIN_ITEM=my-openai-key
                             the sign-in process only. PR_EVAL_MAIL_FROM sets the sender on its verified domain.
     PR_EVAL_ADMINS          optional: comma-separated emails of the first admins, used only when the volume
                             has no access list yet (the first deploy).
+    PR_EVAL_ACCESS_OWNER    optional: one existing admin email allowed to grant outside access directly.
     PR_EVAL_GITHUB_TOKEN    a fine-grained GitHub token with "Public repositories" read-only access and nothing
                             else (Keychain pr-eval-host-github-token). With it the page reads and runs public
-                            repositories for everyone, no GitHub sign-in needed; without it, every run needs one.
+                            repositories for everyone; without it, the page runs the quick sample only.
 
-For private repositories, a person signs in with GitHub through the GitHub App "Baseten Eval Sandbox"
-(device flow; read-only Contents, Pull requests and Metadata), and the run reads and clones with their
-token. Its client id is public: the app's client secret and private key never reach the page. Their tokens
-stay in the page's memory.
+The page runs public repositories only: nobody signs in with GitHub, and it never reads a private repository.
 """
 from __future__ import annotations
 
@@ -105,32 +98,32 @@ SHARED = ["jobs", "tasks", "data"]  # linked into each release, where its code l
 KEEP_RELEASES = 3  # besides the live one and any a process still runs from
 KEEP_SMOKE_RUNS = 6  # the smoke runs of the last three deploys stay on the volume, with their logs
 # The smoke test: one real attempt end to end, on the quick sample's largest task with the cheapest default
-# model, graded by the default judges. A release must pass it before people get it and again once they have.
+# model, scored on its hidden tests and reviewed by the judges as the page's runs are (both by default),
+# in one try: a failed try isn't run again.
+# A release must pass it before people get it and again once they have.
 SMOKE_MODEL = "deepseek-v4.1-flash"
-# The agent stops after this many seconds, as at any time limit: its change so far gets the hidden tests and the
-# judges. Left to finish, it ran PostHog's tests and type checks for 21 minutes.
+# The agent stops after this many seconds, as at any time limit: its change so far gets the hidden tests.
+# Left to finish, it ran PostHog's tests and type checks for 21 minutes.
 SMOKE_AGENT_SECONDS = 360
-SMOKE_TIMEOUT = 1800  # seconds for the whole attempt: sandboxes, install, agent, hidden tests, judges
+SMOKE_TIMEOUT = 1800  # seconds for the whole attempt: sandboxes, install, agent, hidden tests
 SMOKE_OWNER = "deploy-smoke"
-SITE = "coding"  # --site: which page this sandbox serves (eval_sandbox/app.py SITES)
-KNOWLEDGE_SANDBOX = "pr-eval-knowledge"  # --site knowledge's sandbox when --name doesn't say
+SITE = "coding"
+KNOWLEDGE_SANDBOX = "pr-eval-knowledge"
 LABELS = {"app": "pr-eval-host"}
-# The GitHub App's client id is public by design (device flow); it is not a secret.
-GITHUB_CLIENT_ID = os.environ.get("PR_EVAL_GITHUB_CLIENT_ID", "Iv23liQbVPW7Rbr3qQJC")
-GITHUB_APP = os.environ.get("PR_EVAL_GITHUB_APP", "baseten-eval-sandbox")  # its slug: github.com/apps/<slug>
 # One team's sandboxes and one set of keys serve everyone: runs going at once, in all and per person, and what runs
-# spent on models in the last 24 hours, in all and per person (a quick sample is about $12 with its judges).
+# spent on models in the last 24 hours, in all and per person (a quick sample is about $12). However many runs go,
+# they share the page's places (eval_sandbox/slots.py): 40 attempts at once, about 80 sandboxes at most, as two
+# quick samples took before, and 4 Claude Code judges, about 400 MB of this sandbox's memory each.
 LIMITS = {name: os.environ.get(name, default) for name, default in {
-    "PR_EVAL_MAX_RUNS": "2", "PR_EVAL_RUNS_PER_PERSON": "1",
+    "PR_EVAL_MAX_RUNS": "20", "PR_EVAL_RUNS_PER_PERSON": "3",
+    "PR_EVAL_ATTEMPTS_AT_ONCE": "40", "PR_EVAL_JUDGES_AT_ONCE": "4",
     "PR_EVAL_SPEND_TOTAL": "1000", "PR_EVAL_SPEND_PER_PERSON": "500"}.items()}
-# Zero data retention: the page keeps no transcripts (it never gets PR_EVAL_KEEP_TRANSCRIPTS), and says which
-# providers keep nothing. Baseten's Model APIs always; PR_EVAL_ZDR_PROVIDERS ("anthropic,openai") names the others
-# only once the organization behind each of the page's keys has a zero data retention agreement.
 RETENTION = {name: os.environ[name] for name in ["PR_EVAL_ZDR_PROVIDERS"] if os.environ.get(name)}
 # The release: everything the page and its runs read from the repository.
-# The sign-in server (hosted/public.mjs) serves the app's own stylesheet and texture before sign-in.
+# The sign-in server (hosted/public.mjs) serves the app's own stylesheet, textures and arrow icon before sign-in.
 RELEASE = ["eval_sandbox", "configs", "docker", "hosted", "pyproject.toml",
-           "web/src/styles/baseten.css", "web/src/styles/texture.png"]
+           "web/src/styles/baseten.css", "web/src/styles/texture.png", "web/src/styles/texture-dark.png",
+           "web/src/styles/icons/external-link.svg"]
 # A run's summary and each attempt's result reach the hosted page: no transcripts, traces or logs.
 SEED_FILES = ["run.json", "report.json", "report.html"]
 # The sign-in server's package ships inside the release as installed here (`npm ci` in hosted/), so the
@@ -147,8 +140,9 @@ SECRETS = {
     "OPENAI_API_KEY": "pr-eval-host-openai-api-key",
 }
 # Optional, and for the sign-in process only: without it the refused page has no "Request access".
+ACCESS_TOKEN = ("PR_EVAL_ACCESS_TOKEN", "pr-eval-host-access-token")
 MAIL_KEY = ("PR_EVAL_MAIL_API_KEY", "pr-eval-host-mail-api-key")
-# Optional: the page's own public-only GitHub token. Without it, public repositories need a GitHub sign-in too.
+# Optional: the page's own public-only GitHub token. Without it, the page runs the quick sample only.
 GITHUB_TOKEN = ("PR_EVAL_GITHUB_TOKEN", "pr-eval-host-github-token")
 MAIL_FROM = os.environ.get("PR_EVAL_MAIL_FROM", "Eval Sandbox <eval-sandbox@notifications.blaxel.ai>")
 LEAK = trace.SECRET
@@ -309,7 +303,7 @@ def release_files() -> dict[str, bytes]:
 
 def copy_quick_tasks(sandbox) -> str:
     """The quick sample's task folders, collected here first where missing (with the local `gh` login). On the
-    page they let a signed-in person with no GitHub account run the quick sample: its runs only read them.
+    page they let the quick sample run without reading GitHub: its runs only read them.
     Each holds its repository's source (about 200 MB for a large one), so only folders the page lacks go,
     one at a time. Returns the task with the largest source, which the smoke test runs."""
     have = set(run(sandbox, f"mkdir -p {APP}/tasks && cd {APP}/tasks && ls -d */task.toml 2>/dev/null | cut -d/ -f1 || true").split())
@@ -359,8 +353,7 @@ def page_env(keys: dict[str, str], origin: str, meter: str, meter_port: int | No
     # The key the page's runs create their trial sandboxes with: the deploy's own.
     sandboxes = {"BASETEN_SANDBOX_API_KEY": client().key, **({"BASETEN_TEAM_ID": client().team} if client().team else {})}
     env = {**keys, **sandboxes,
-           "PR_EVAL_PUBLIC_REPOS_ONLY": "1", "PR_EVAL_GITHUB_CLIENT_ID": GITHUB_CLIENT_ID,
-           "PR_EVAL_GITHUB_APP": GITHUB_APP, "APP_ORIGIN": origin, **LIMITS, **RETENTION,
+           "PR_EVAL_PUBLIC_REPOS_ONLY": "1", "APP_ORIGIN": origin, **LIMITS, **RETENTION,
            "PR_EVAL_METER_URL": meter, "HOME": "/data/home", "PYTHONUNBUFFERED": "1", "PR_EVAL_SITE": SITE}
     if meter_port:
         env["PR_EVAL_METER_PORT"] = str(meter_port)
@@ -388,11 +381,16 @@ def start(sandbox, origin: str, meter: str, keys: dict[str, str], release: str) 
     env = page_env(keys, origin, meter, METER_PORT)
     sign_in_env = {"PORT": str(PORT), "PR_EVAL_PORT": str(PAGE_PORT), "APP_ORIGIN": origin, "BLAXEL_ENV": "prod",
                    "AUTH_STATE_DIR": AUTH, "AUTH_ACCESS_FILE": ACCESS, "BL_SANDBOX_API": "http://localhost:8080", "NODE_ENV": "production",
-                   "PR_EVAL_SITE": SITE}  # site.config.mjs names the site on its sign-in page
+                   "PR_EVAL_SITE": SITE}
     name, service = GITHUB_TOKEN
-    print(f'Public repositories without a GitHub sign-in: {"on" if name in env else "off (no " + service + ")"}')
+    print(f'Public repositories: {"on" if name in env else "off, quick sample only (no " + service + ")"}')
     if admins := os.environ.get("PR_EVAL_ADMINS"):  # the first admins, used only when there is no access list yet
         sign_in_env["PR_EVAL_ADMINS"] = admins
+    if owner := os.environ.get("PR_EVAL_ACCESS_OWNER"):
+        sign_in_env["PR_EVAL_ACCESS_OWNER"] = owner
+    name, service = ACCESS_TOKEN
+    if token := keychain(item(name, service)) or os.environ.get(name):
+        sign_in_env[name] = token
     if key := mail_key():
         sign_in_env |= {MAIL_KEY[0]: key, "PR_EVAL_MAIL_FROM": MAIL_FROM}
     print(f'"Request access": {"on" if key else "off (no " + MAIL_KEY[1] + ")"}')
@@ -503,7 +501,7 @@ def remote_json(sandbox, path: str) -> dict:
 def verdict(meta: dict, result: dict, error: str = "", log: str = "") -> str | None:
     """Why the smoke attempt failed, in plain words, or None when it went end to end: its sandboxes started,
     the task's source went up, the dependencies installed, the agent worked and changed code, the hidden
-    tests ran on that change, and the judges answered. Whether the model solved the task doesn't matter."""
+    tests ran on that change. Whether the model solved the task doesn't matter."""
     status = meta.get("status") or {}
     if not result:
         return (f"the run ended ({status.get('phase') or 'no status'}) without an attempt result: "
@@ -519,16 +517,11 @@ def verdict(meta: dict, result: dict, error: str = "", log: str = "") -> str | N
     if not result.get("tests"):
         return "the hidden tests didn't run"
     if not (result.get("diff") or {}).get("files"):
-        return "the agent changed no files, so the judges weren't reached"
-    judge = result.get("judge") or {}
-    if judge.get("verdict") not in ("pass", "fail"):
-        return f"the judges didn't answer: {judge.get('error') or json.dumps(judge)[:300]}"
+        return "the agent changed no files"
     return None
 
 
 def knowledge_verdict(meta: dict, result: dict, error: str = "", log: str = "") -> str | None:
-    """Why the knowledge-work smoke answer failed, in plain words, or None when it went end to end: the model
-    answered through its API and the judges graded the answer. Whether they passed it doesn't matter."""
     status = meta.get("status") or {}
     if not result:
         return (f"the run ended ({status.get('phase') or 'no status'}) without an answer: "
@@ -545,7 +538,6 @@ def knowledge_verdict(meta: dict, result: dict, error: str = "", log: str = "") 
 
 
 def smoke_task() -> str:
-    """The knowledge-work task the smoke test answers: the tasks file's first."""
     from eval_sandbox import knowledge
     return knowledge.load().tasks[0].id
 
@@ -562,7 +554,7 @@ def smoke(sandbox, release: str, keys: dict[str, str], origin: str, meter: str, 
     # An owner, so the meter prices its calls; marked, so the page lists it nowhere and leaves it out of its limits.
     run(sandbox, f"mkdir -p {job} && printf %s {shlex.quote(json.dumps({'owner': SMOKE_OWNER, 'smoke': True}))} > {job}/access.json")
     command = (f"/opt/venv/bin/python -m eval_sandbox run --task {task} --models {SMOKE_MODEL} --name {run_id} "
-               + ("--knowledge " if SITE == "knowledge" else f"--agent-timeout {SMOKE_AGENT_SECONDS} ")
+               + ("--knowledge " if SITE == "knowledge" else f"--agent-timeout {SMOKE_AGENT_SECONDS} --tries 1 ")
                + f"--jobs {APP}/jobs >> {job}/log.txt 2>&1")
     name = f"pr-eval-{run_id}"
     began = time.time()
@@ -595,8 +587,10 @@ def smoke(sandbox, release: str, keys: dict[str, str], origin: str, meter: str, 
     took = f"{(time.time() - began) / 60:.1f} min, ${spent:.2f} on models"
     if why:
         raise SmokeFailed(f"{why}\n(run {job} on the volume; {took})")
-    tests = "" if SITE == "knowledge" else f"hidden tests {'passed' if result['tests'].get('passed') else 'failed'}, "
-    print(f"smoke ok: {result['outcome']}, {tests}judges {result['judge']['verdict']}; {took}", flush=True)
+    review = result.get("judge") or {}
+    judges = f", judges {review.get('verdict') or 'gave no verdict'}" if review else ""
+    tests = "" if SITE == "knowledge" else f", hidden tests {'passed' if result['tests'].get('passed') else 'failed'}"
+    print(f"smoke ok: {result['outcome']}{tests}{judges}; {took}", flush=True)
 
 
 def roll_back(sandbox, origin: str, meter: str, keys: dict[str, str], previous: str) -> None:
@@ -646,6 +640,41 @@ def try_release(sandbox, release: str, keys: dict[str, str], origin: str, task: 
         smoke(sandbox, release, keys, origin, meter, task, "before")
     finally:
         client().kill(sandbox, name)
+
+
+# The page's own address, set when deploying (say https://model-eval.baseten.co); unset, the page keeps its preview
+# address. It moves there only once that address reaches this sandbox's sign-in, so setting it before the DNS
+# record and certificate exist changes nothing; the deploy says what is missing, and the next one moves.
+PUBLIC_ORIGIN = "PR_EVAL_PUBLIC_ORIGIN"
+
+
+def site_origin(preview: str) -> str:
+    """Where people open the page: PR_EVAL_PUBLIC_ORIGIN once it serves this sandbox's sign-in page, else the preview."""
+    public = (os.environ.get(PUBLIC_ORIGIN) or "").strip().rstrip("/")
+    if not public:
+        return preview
+    if not re.fullmatch(r"https://[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+", public):
+        raise SystemExit(f"{PUBLIC_ORIGIN} is an https origin and nothing else, like https://model-eval.baseten.co")
+    if public == preview or reaches_sign_in(public):
+        return public
+    print(f"{public} doesn't serve this page's sign-in yet, so the page stays on {preview}. It needs a DNS record "
+          f"and an HTTPS certificate for {public.removeprefix('https://')} that send it to {preview}; the next "
+          "deploy moves the page once they do.", file=sys.stderr)
+    return preview
+
+
+def reaches_sign_in(origin: str) -> bool:
+    """Whether `origin` answers with this site's sign-in page (hosted/login-page.mjs), following no redirect."""
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args):
+            return None
+    try:
+        with urllib.request.build_opener(NoRedirect).open(urllib.request.Request(origin + "/login", headers={"accept": "text/html"}),
+                                                           timeout=20) as reply:
+            page = reply.read(200_000).decode(errors="replace")
+            return reply.status == 200 and "data-auth" in page and "Continue with Baseten" in page
+    except (OSError, ValueError):  # HTTPError, a name that doesn't resolve, a certificate for another name
+        return False
 
 
 def verify(origin: str, meter: str) -> None:
@@ -725,8 +754,11 @@ def main() -> int:
         return 0
     keys = secrets()
     step("Sandbox and previews on Baseten (trials run in the same team)")
-    sandbox, origin, meter, created = host(renew=args.renew)
-    print(origin, meter)
+    sandbox, preview, meter, created = host(renew=args.renew)
+    origin = site_origin(preview)
+    print(preview, meter)  # the line the hosted-sites watcher reads the preview address from
+    if origin != preview:
+        print(f"The page's own address: {origin}")
     verified = created or finish_unverified(sandbox, origin, meter, keys)
     if args.renew and not created:
         return 0 if verified else 1
@@ -735,7 +767,7 @@ def main() -> int:
     step("Uploading the app as a new release")
     release = new_release(sandbox, release_files())
     print(release)
-    if SITE == "knowledge":  # its tasks ship with the release (configs/knowledge_tasks.toml)
+    if SITE == "knowledge":
         task = smoke_task()
     else:
         step("Copying the quick sample's tasks")

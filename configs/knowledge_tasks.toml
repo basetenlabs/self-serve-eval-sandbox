@@ -1,14 +1,3 @@
-# The knowledge-work sample: everyday requests people bring to a chat model at work, each with the
-# documents it needs and a checklist of what a good answer gets right. `pr-eval run --knowledge` has
-# every model answer every task once, through its own API, and the judge panel grades each answer
-# against its checklist and documents. The company, people and numbers are made up.
-#
-# Tasks come in subjects (`category`), two to a subject, listed together: the page shows them grouped that way.
-#
-# To evaluate your own work, copy this file, write tasks in the same shape and pass
-# --knowledge-tasks path/to/tasks.toml. Keep every checklist item something a reader can check
-# from the documents alone: the judges see exactly what the model saw, plus the checklist.
-
 [context]
 company = "Fernwood Supply, a distributor of commercial kitchen equipment (refrigeration, ovens, dishwashers, ice machines) to restaurants in the western US"
 today = "Tuesday, November 17, 2026"

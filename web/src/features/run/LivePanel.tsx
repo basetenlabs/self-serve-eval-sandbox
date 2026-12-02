@@ -4,11 +4,12 @@ import { useNow } from "@/lib/api";
 import { clock, pct, usd } from "@/lib/format";
 import type { Swatch as SwatchT } from "@/lib/models";
 import { isKnowledge } from "@/lib/kind";
-import { isChecking, isFinal, isLive, SANDBOXES, STAGE, type Tone } from "@/lib/stages";
+import { counted, isChecking, isFinal, isLive, SANDBOXES, STAGE, type Tone } from "@/lib/stages";
 import type { Model, Run } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { Activity, useActivity } from "./Activity";
 import { Board, BoardLegend, toneStyle } from "./Board";
+import { Setup } from "./Setup";
 
 /** The run as it happens: the sandbox fleet, progress, scores so far, the board and a feed. */
 export function LivePanel({ run, models, colors, onOpen }: { run: Run; models: Model[]; colors: Record<string, SwatchT>; onOpen?: (taskId: string) => void }) {
@@ -18,16 +19,21 @@ export function LivePanel({ run, models, colors, onOpen }: { run: Run; models: M
   const feed = useActivity(run, labels);
   const b = run.board;
   const knowledge = isKnowledge(run);
+  // Working out a repository's commands, or where that failed: what the board is waiting for.
+  const setup = Object.values(run.setup ?? {}).find((s) => (active && run.step === "commands" && s.state === "working")
+    || (run.phase === "failed" && s.state === "failed"));
+  const setupPanel = setup ? <Setup setup={setup} now={now} live={active} /> : null;
   if (!b) {
-    return <Empty title={active ? (knowledge ? "Loading tasks" : "Finding pull requests") : "No board for this run"}>
+    return setupPanel ?? <Empty title={active ? (knowledge ? "Loading tasks" : "Finding pull requests") : "No board for this run"}>
       {run.detail || (knowledge ? "The board fills in as the tasks load." : "The board fills in as PRs are found and checked.")}</Empty>;
   }
   // A run that ended before any model started has no fleet, progress or scores to show.
   if (!active && !b.rows.some((row) => row.cells.some((c) => isFinal(c) || isLive(c.stage)))) {
-    return <Empty title={knowledge ? "No answers came in" : "No attempts ran"}>{run.phase === "stopped" ? "The run was stopped before any model started." : "The run ended before any model started; the note above says why."}</Empty>;
+    return setupPanel ?? <Empty title={knowledge ? "No answers came in" : "No attempts ran"}>{run.phase === "stopped" ? "The run was stopped before any model started." : "The run ended before any model started; the note above says why."}</Empty>;
   }
   return (
     <div className="grid gap-12">
+      {setupPanel}
       <div className="grid gap-10 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,0.85fr)_minmax(0,1.1fr)]">
         {knowledge ? <Calls run={run} colors={colors} /> : <Fleet run={run} colors={colors} />}
         <Progress run={run} now={now} unit={knowledge ? "answers" : "attempts"} />
@@ -37,7 +43,7 @@ export function LivePanel({ run, models, colors, onOpen }: { run: Run; models: M
         <div className={cn("grid gap-10", active && "xl:grid-cols-[minmax(0,1fr)_360px]")}>
           <Column heading="Board" aside={<span className="label-xs text-muted-foreground">{knowledge
             ? (onOpen ? "Open a finished cell for the answer and the judges' reasons" : "One row per task · one cell per answer")
-            : (onOpen ? "Open a finished cell for its diff and the judges' reasons" : "One row per PR · one cell per attempt")}</span>} className="min-w-0">
+            : (onOpen ? "Open a finished cell for its diff and trace" : "One row per PR · one cell per attempt")}</span>} className="min-w-0">
             <Board run={run} models={models} colors={colors} now={now} onOpen={onOpen} />
             <div className="mt-4"><BoardLegend judged={run.judged !== false} knowledge={knowledge} /></div>
           </Column>
@@ -54,6 +60,7 @@ function Fleet({ run, colors }: { run: Run; colors: Record<string, SwatchT> }) {
   const active = isActive(run.phase);
   const vms: { tone: Tone; model?: string; verifier?: boolean }[] = [];
   if (active) {
+    for (let i = 0; i < (b.setup_sandboxes ?? 0); i++) vms.push({ tone: "check" }); // working out install and test commands
     for (const row of b.rows) {
       if (isChecking(row)) vms.push({ tone: "check" });
       for (const c of row.cells) {
@@ -65,7 +72,7 @@ function Fleet({ run, colors }: { run: Run; colors: Record<string, SwatchT> }) {
     }
   }
   const cells = b.rows.flatMap((r) => r.cells);
-  const scored = cells.filter((c) => c.stage !== "left-out" && c.stage !== "not-run").length;
+  const scored = cells.filter(counted).length;
   const capacity = Math.min(96, Math.max(vms.length, (b.concurrency || 8) * 2));
   return (
     <Column heading="Sandboxes" aside={active ? <span className="label-xs text-muted-foreground">Up to {capacity} at once</span> : null}>
@@ -90,13 +97,17 @@ function Fleet({ run, colors }: { run: Run; colors: Record<string, SwatchT> }) {
             <span className="inline-flex items-center gap-2"><i className="size-2.5 bg-darkGrey1" />Hidden tests</span>
             <span className="inline-flex items-center gap-2"><i className="ev-tone idle size-2.5" />Free</span>
           </div>
+          {b.shared && b.shared.waiting > 0 && b.shared.held >= b.shared.limit && (
+            <p className="mt-4 text-[13px] text-muted-foreground">
+              Everyone's runs share {b.shared.limit} attempts at once on this page, and all are in use. The rest of yours start as places free up, the next one to the run with the fewest going.
+            </p>
+          )}
         </>
       )}
     </Column>
   );
 }
 
-/** A knowledge-work run's model calls: one square per answer in flight, coloured by what it waits on. No sandboxes. */
 function Calls({ run, colors }: { run: Run; colors: Record<string, SwatchT> }) {
   const b = run.board!;
   const active = isActive(run.phase);
@@ -135,7 +146,7 @@ function Progress({ run, now, unit }: { run: Run; now: number; unit: string }) {
   const active = isActive(run.phase);
   const cells = run.board!.rows.flatMap((r) => r.cells);
   const finished = cells.filter(isFinal).length;
-  const scored = cells.filter((c) => c.stage !== "left-out" && c.stage !== "not-run").length;
+  const scored = cells.filter(counted).length;
   const share = scored ? finished / scored : 0;
   let seconds = run.started ? ((active ? now : new Date(run.active_at).getTime()) - new Date(run.started).getTime()) / 1000 : null;
   if (!active && seconds != null && seconds > 3 * 3600) seconds = null; // regraded or resumed later: the span isn't the run's time

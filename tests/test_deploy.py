@@ -20,7 +20,7 @@ deploy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(deploy)
 
 WENT = {"outcome": "failed", "invalid_reason": None, "setup": {"exit_code": 0}, "agent": {"subtype": "success"},
-        "diff": {"files": 2}, "tests": {"passed": False}, "judge": {"verdict": "fail"}}
+        "diff": {"files": 2}, "tests": {"passed": False}}
 
 
 
@@ -78,17 +78,47 @@ class SignInAcrossReleases(unittest.TestCase):
         # (releases/<id>/data/access.json) changed it on each deploy and signed everyone out.
         started = []
         fake = mock.Mock(processes=lambda sandbox: [], start=lambda sandbox, name, **kw: started.append((name, kw)))
-        with mock.patch.object(deploy, "CLIENT", fake), mock.patch.object(deploy, "serving"), \
+        with mock.patch.dict(os.environ, {"PR_EVAL_ACCESS_OWNER": "owner@example.org"}), \
+                mock.patch.object(deploy, "CLIENT", fake), mock.patch.object(deploy, "serving"), \
                 mock.patch.object(deploy, "mail_key", return_value=None), mock.patch.object(deploy, "keychain", return_value=None):
             for release in [f"{deploy.RELEASES}/20261111-080000-aaaaaaa", f"{deploy.RELEASES}/20261111-081500-d131a6e"]:
                 deploy.start("box", "https://eval.example", "https://meter.example", {}, release)
         files = [kw["env"]["AUTH_ACCESS_FILE"] for name, kw in started if name.startswith("pr-eval-sign-in")]
         self.assertEqual(files, ["/data/app/data/access.json"] * 2)
+        for name, kw in started:
+            owner = kw["env"].get("PR_EVAL_ACCESS_OWNER")
+            self.assertEqual(owner, "owner@example.org" if name.startswith("pr-eval-sign-in") else None)
+
+
+class SiteOrigin(unittest.TestCase):
+    PREVIEW = "https://abc.preview.example"
+
+    def origin(self, value: str | None, reaches: bool = False) -> tuple[str, list]:
+        asked = []
+        env = {k: v for k, v in os.environ.items() if k != deploy.PUBLIC_ORIGIN} | ({deploy.PUBLIC_ORIGIN: value} if value is not None else {})
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(deploy, "reaches_sign_in", side_effect=lambda o: asked.append(o) or reaches), \
+                mock.patch("sys.stderr"):
+            return deploy.site_origin(self.PREVIEW), asked
+
+    def test_unset_keeps_the_preview_and_asks_nothing(self):
+        self.assertEqual(self.origin(None), (self.PREVIEW, []))
+        self.assertEqual(self.origin(""), (self.PREVIEW, []))
+
+    def test_the_page_moves_once_its_address_serves_this_sign_in(self):
+        self.assertEqual(self.origin("https://eval.example/", reaches=True), ("https://eval.example", ["https://eval.example"]))
+
+    def test_until_then_it_stays_on_the_preview(self):
+        self.assertEqual(self.origin("https://eval.example", reaches=False), (self.PREVIEW, ["https://eval.example"]))
+
+    def test_only_a_bare_https_origin_is_taken(self):
+        for bad in ("http://eval.example", "https://eval.example/path", "eval.example", "https://eval.example:8443",
+                    "https://user@eval.example"):
+            with self.subTest(bad), self.assertRaises(SystemExit):
+                self.origin(bad)
 
 
 class KnowledgeSite(unittest.TestCase):
-    """--site knowledge: the knowledge-work page, its own sandbox, and a smoke test of one graded answer."""
-
     def test_the_page_and_its_sign_in_know_their_site(self):
         started = []
         fake = mock.Mock(processes=lambda sandbox: [], start=lambda sandbox, name, **kw: started.append((name, kw)), key="k", team=None)
@@ -118,7 +148,7 @@ class KnowledgeSite(unittest.TestCase):
 class SmokeVerdict(unittest.TestCase):
     def test_an_attempt_that_went_end_to_end_passes_whether_or_not_it_solved(self):
         self.assertIsNone(deploy.verdict({}, WENT))
-        self.assertIsNone(deploy.verdict({}, {**WENT, "outcome": "solved", "judge": {"verdict": "pass"}}))
+        self.assertIsNone(deploy.verdict({}, {**WENT, "outcome": "solved", "tests": {"passed": True}}))
         self.assertIsNone(deploy.verdict({}, {**WENT, "agent": {"timed_out": True}}))  # stopped at its time limit
 
     def test_a_not_scored_attempt_fails_with_its_cause(self):
@@ -134,7 +164,7 @@ class SmokeVerdict(unittest.TestCase):
 
     def test_each_missing_step_fails(self):
         for change, words in [({"agent": {}}, "agent"), ({"tests": None}, "hidden tests"),
-                              ({"diff": {"files": 0}}, "changed no files"), ({"judge": {"error": "429"}}, "judges"),
+                              ({"diff": {"files": 0}}, "changed no files"),
                               ({"outcome": "interrupted"}, "interrupted")]:
             with self.subTest(change=change):
                 self.assertIn(words, deploy.verdict({}, {**WENT, **change}))
@@ -162,7 +192,7 @@ class UnverifiedRelease(unittest.TestCase):
         def smoke(*args):
             calls.append(("smoke", args[1], args[-1]))
             if smoke_fails:
-                raise deploy.SmokeFailed("judges failed")
+                raise deploy.SmokeFailed("the hidden tests didn't run")
 
         with mock.patch.object(deploy, "remote_json", lambda box, path: left), \
                 mock.patch.object(deploy, "live_release", lambda box: live), \
@@ -217,6 +247,12 @@ class SmokeStaysAwake(unittest.TestCase):
         started = inspect.getsource(deploy.smoke)
         self.assertIn('"keepAlive": True', started)
         self.assertIn('"timeout": SMOKE_TIMEOUT', started)  # and bounded: awake no longer than the run may take
+
+    def test_the_smoke_attempt_is_graded_like_the_pages_runs_in_one_try(self):
+        import inspect
+        started = inspect.getsource(deploy.smoke)
+        self.assertIn("--tries 1", started)  # a failed try run again would only make the deploy slower
+        self.assertNotIn("--judge", started)  # the page's runs have the judges a run picks by default, and so does this
 
 
 class PageSandboxes(unittest.TestCase):

@@ -3,10 +3,10 @@ import { retention } from "../src/features/home/Retention";
 import type { AppState } from "../src/lib/types";
 
 const JUDGES = ["Claude Opus 5.5", "GPT-6.1 Sol"];
-const state = (sign_in: boolean, zdr: string[], site: "coding" | "knowledge" = "knowledge"): AppState => ({
-  checks: { sandboxes: true, gh: false, image: true, judge: { label: "Judge", ok: true } },
-  models: [], runs: [], quick: { tasks: 6, repos: 3, ready: true }, default_limit: 5, max_limit: 40, busy: false,
-  github: { sign_in, login: null }, favorites: [], site,
+const state = (hosted: boolean, zdr: string[], site: "coding" | "knowledge" = "knowledge"): AppState => ({
+  checks: { sandboxes: true, gh: false, image: true },
+  models: [], runs: [], quick: { tasks: 6, repos: 3, ready: true }, max_limit: 40, busy: false,
+  github: { hosted, public: true }, favorites: [], site,
   retention: { providers: ["anthropic", "baseten", "openai"], zdr,
                judges_outside: JUDGES.filter((_, i) => !zdr.includes(["anthropic", "openai"][i])), transcripts: false },
 });
@@ -25,6 +25,7 @@ describe("zero data retention", () => {
     const said = retention(state(false, ["baseten"], "coding"))!;
     expect(said.ours).toMatch(/^pr-eval logs no prompts, code or answers/);
     expect(said.theirs).toMatch(/With your own Anthropic and OpenAI keys, their retention applies: none only if your account has zero data retention, which pr-eval can't check\./);
+    expect(said.theirs).toMatch(/judges read every attempt when the LLM judges are on\.$/);
   });
 
   it("says every provider keeps nothing only once each one is named", () => {

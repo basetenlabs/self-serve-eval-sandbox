@@ -16,9 +16,9 @@ export function requestMessage({ origin, email, to, name = 'Eval Sandbox' }) {
     text: [
       `${email} signed in to ${name} with a verified Blaxel account that isn't on the list, and asked for access.`,
       '',
-      `Add them: ${link}`,
+      `Review the request: ${link}`,
       '',
-      'The link opens the Access page with their address filled in under Invited people. Nothing changes until you press Add.',
+      'The link opens the Access page with their address filled in. Enter the reason and submit it for approval.',
       '',
       `You get this as ${/^[AEIOU]/.test(name) ? 'an' : 'a'} ${name} admin: ${origin}`,
     ].join('\n'),

@@ -22,10 +22,7 @@ export function rank<T extends Model>(models: T[], S: Record<string, Summary | u
 
 export interface Takeaway {
   sentence: string;
-  /** The results' headline, led by what the gap is worth: "Baseten's GLM-5.3 is 71% cheaper per solved task than
-   *  Claude Opus 5.5." Falls back to who solved what when cost and time are about the same. */
   headline: string;
-  /** Under the headline: a time lead the headline didn't say, then who solved what. */
   subline?: string;
   /** The paired verdict, split for the report's headline: who solved more, then the cost line. */
   verdict?: { head: string; cost?: string };
@@ -171,9 +168,9 @@ function signTest(x: number, y: number): number {
   return Math.min(1, (2 * tail) / 2 ** n);
 }
 
-/** "Both models solved the same 6 PRs." Worded around solved work. On coding work a lead only counts as clear when
+/** "Both models solved the same 6 PRs." Worded around solved work. A lead only counts as clear when
  *  the PRs one model solved and the other didn't make it unlikely by chance; otherwise it's too close to call.
- *  Knowledge work states the counts as they are. With more models shown than these two, it names them. */
+ *  With more models shown than these two, it names them. */
 function verdict(open: Model, closed: Model, p: Paired, cost: Lead | undefined, many: boolean, knowledge: boolean): { head: string; cost?: string } {
   const o = p.both.length + p.open.length, c = p.both.length + p.closed.length;
   const both = many ? `${open.label} and ${closed.label}` : "Both models";
@@ -209,7 +206,6 @@ function costLine(c: Lead, pair: Model[], many: boolean): string {
 export function takeaway(models: Model[], S: Record<string, Summary | undefined>, report?: Pick<Report, "tasks" | "trials"> & { run?: { kind?: string | null } }): Takeaway {
   const t = takeawayOf(models, S, report, isKnowledge(report?.run));
   if (!isKnowledge(report?.run)) return t;
-  // A knowledge-work run says the same things about tasks.
   const k = (s: string) => say(s, true);
   const fix = (l?: Lead) => l && { ...l, chip: k(l.chip), note: k(l.note), solved: k(l.solved) };
   return { ...t, sentence: k(t.sentence), headline: k(t.headline), subline: t.subline && k(t.subline), verdict: t.verdict && { head: k(t.verdict.head), cost: t.verdict.cost && k(t.verdict.cost) },
@@ -259,9 +255,6 @@ function takeawayOf(models: Model[], S: Record<string, Summary | undefined>, rep
   return { sentence, ...headlines(cost, leads.time, v ? v.head : `${quality}.`), verdict: v, pairs, open, closed, ...leads };
 }
 
-/** The results' headline leads with the gap, in the chips' own words: cost first, and time with it when the same
- *  model leads both against the same one; a time lead by another model opens the line under it, then who solved
- *  what. With cost and time both about the same, who solved what is the headline. */
 function headlines(cost: Lead | undefined, time: Lead | undefined, solved: string): { headline: string; subline?: string } {
   const c = cost && !cost.tie ? cost : undefined, t = time && !time.tie ? time : undefined;
   const took = (l: Lead) => LEAD_WORDS.median_seconds.says(l.gap);
@@ -275,4 +268,33 @@ function headlines(cost: Lead | undefined, time: Lead | undefined, solved: strin
   }
   if (t) return { headline: `${whose(t.model)} ${took(t)} than ${t.vs.label}.`, subline: join(cost && "Both cost about the same per solved task.", solved) };
   return { headline: solved, subline: cost ? `${cost.model.label} and ${cost.vs.label} cost about the same per solved task.` : undefined };
+}
+
+/** A model's share of the PRs it has a scored attempt on that it solved, or null before one is scored. */
+export const solvedShare = (s: Summary | undefined): number | null => (s?.tasks ? s.tasks_solved / s.tasks : null);
+
+/** One model on the quality-against-cost chart: costing less and solving a larger share are both better. */
+export interface Tradeoff {
+  key: string;
+  cost: number;
+  share: number;
+}
+
+/**
+ * The Pareto frontier: the models no other model beats on both cost and share solved, cheapest first, so joining
+ * them in order draws the line. One model beats another when it costs no more and solves no smaller a share, and
+ * is better on at least one of the two; two with the same figures both stay. A point missing a figure takes no part.
+ */
+export function frontier(points: Tradeoff[]): string[] {
+  const ok = points.filter((p) => Number.isFinite(p.cost) && Number.isFinite(p.share));
+  const beats = (a: Tradeoff, b: Tradeoff) => a.cost <= b.cost && a.share >= b.share && (a.cost < b.cost || a.share > b.share);
+  return ok.filter((p) => !ok.some((q) => beats(q, p)))
+    .sort((a, b) => a.cost - b.cost || a.share - b.share)
+    .map((p) => p.key);
+}
+
+/** How many solved attempts each try solved, from a summary's `solved_on`: "5 on try 1, 2 on try 2". */
+export function solvedOn(counts?: number[]): string {
+  const said = (counts ?? []).map((n, i) => (n ? `${n} on try ${i + 1}` : null)).filter(Boolean);
+  return said.length ? said.join(", ") : "–";
 }

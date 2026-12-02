@@ -1,6 +1,3 @@
-"""Zero data retention: pr-eval keeps no transcript past grading, never asks OpenAI to keep a response, and
-says a provider keeps nothing only when the page's admins name it."""
-
 import io
 import json
 import os
@@ -40,7 +37,7 @@ class TranscriptTest(unittest.TestCase):
 
     def test_a_knowledge_answer_is_kept_only_in_its_result(self):
         sample = knowledge.load(knowledge.DEFAULT_TASKS)
-        model = config.load()[0]["glm-5.3"]
+        model = config.load()[0]["glm-5.4"]
         got = {"text": "the answer", "tokens": {"input": 10, "cached_input": 0, "output": 5}, "cost_usd": 0.001}
         verdict = {"verdict": "pass", "reason": "ok", "panel": []}
         with tempfile.TemporaryDirectory() as d, mock.patch.object(config, "KEEP_TRANSCRIPTS", False), \
@@ -95,7 +92,7 @@ class ProviderTest(unittest.TestCase):
     def test_each_judge_is_known_by_whose_servers_it_calls(self):
         panel = config.load()[1]
         self.assertEqual({j.name: config.company(j.provider, j.base_url) for j in panel.judges},
-                         {"Claude Opus 5.5": "anthropic", "GPT-6.1 Sol": "openai", "Kimi K3": "baseten"})
+                         {"Claude Opus 5.5": "anthropic", "GPT-6.1 Sol": "openai", "Kimi K3.1 Pro": "baseten"})
 
     def test_the_page_names_only_the_providers_its_admins_vouch_for(self):
         catalog, panel = config.load()

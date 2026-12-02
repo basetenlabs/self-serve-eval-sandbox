@@ -3,7 +3,7 @@ import { Column, DeltaChip } from "@/components/brand";
 import { Chevron } from "@/components/brand/icons";
 import { dur, pct, plural, usd } from "@/lib/format";
 import { say } from "@/lib/kind";
-import { isOpen, type Swatch } from "@/lib/models";
+import { INK_BLACK, isOpen, type Swatch } from "@/lib/models";
 import { Count, Scramble } from "@/lib/motion";
 import { type Lead, type Paired, solvedBy, type Takeaway, wilson } from "@/lib/stats";
 import type { Model, Summary, Task, Trial } from "@/lib/types";
@@ -13,7 +13,7 @@ type Metric = { key: "pass_at_1" | "cost_per_solved" | "median_seconds"; name: s
 
 // The brand's head-to-head: Baseten's side is Green, the comparison Blue. Each model keeps the colour
 // it has in the table and the chart under this, so a second open model is Dark Green, not Green again.
-const GREEN = "var(--color-green)", BLUE = "var(--color-blue)", BLACK = "var(--color-black)";
+const GREEN = "var(--color-green)", BLUE = "var(--color-blue)";
 
 type Side = { m: Model; fill: string; ink: string };
 
@@ -24,20 +24,25 @@ type Side = { m: Model; fill: string; ink: string };
  * The chip names the better of the best open model and the closed one, who serves it and by how much
  * ("Baseten's DeepSeek V4.1 Flash is 71% cheaper"); the line under it says what the chip leaves out.
  */
-export function HeadToHead({ t, S, ranked, colors, trials, judged, attempts, onOpen, sample, knowledge = false }: {
+export function HeadToHead({ t, S, ranked, colors, trials, judgesDecide, attempts, tries = 1, onOpen, sample, escalated, knowledge = false }: {
   t: Takeaway; S: Record<string, Summary>; ranked: Model[]; colors: Record<string, Swatch>; trials: Trial[];
-  judged: boolean; attempts: number; onOpen?: (taskId: string) => void; sample?: string | null; knowledge?: boolean;
+  /** Solved also needed the judges' pass: runs from before they only reviewed. */
+  judgesDecide: boolean; attempts: number; tries?: number; onOpen?: (taskId: string) => void; sample?: string | null;
+  /** Cheapest model first: a model above the first ran only the PRs the ones below failed, so neither who solved
+   *  the same PRs nor solve rates compare; its own results say that instead. */
+  escalated?: boolean;
+  knowledge?: boolean;
 }) {
   const unit = knowledge ? "answer" : "attempt";
-  const grid = !!t.pairs?.n;
+  const grid = !escalated && !!t.pairs?.n;
   const scored = ranked.filter((m) => S[m.key]?.valid);
   if (scored.length < 2) return null;
   const sides: Side[] = [...scored.filter(isOpen), ...scored.filter((m) => !isOpen(m))]
-    .map((m) => ({ m, fill: colors[m.key]?.fill ?? (isOpen(m) ? GREEN : BLUE), ink: colors[m.key]?.ink ?? BLACK }));
+    .map((m) => ({ m, fill: colors[m.key]?.fill ?? (isOpen(m) ? GREEN : BLUE), ink: colors[m.key]?.ink ?? INK_BLACK }));
   const many = sides.length > 2;
   const fills = (open: boolean) => [...new Set(sides.filter((s) => isOpen(s.m) === open).map((s) => s.fill))];
   const metrics: Metric[] = [
-    ...(grid ? [] : [{ key: "pass_at_1", name: "Solve rate", units: `% of ${unit}s · higher is better`, format: (x: number | null) => pct(x), delta: t.solve, max: 1 } as Metric]),
+    ...(grid || escalated ? [] : [{ key: "pass_at_1", name: "Solve rate", units: `% of ${unit}s · higher is better`, format: (x: number | null) => pct(x), delta: t.solve, max: 1 } as Metric]),
     { key: "cost_per_solved", name: "Cost per solved task", units: "USD · lower is better", format: usd, delta: t.cost },
     { key: "median_seconds", name: "Time per task", units: `Median per ${unit} · lower is better`, format: dur, delta: t.time },
   ];
@@ -56,7 +61,7 @@ export function HeadToHead({ t, S, ranked, colors, trials, judged, attempts, onO
       }
     >
       <div>
-        {grid && <Solved p={t.pairs!} sides={sides} by={solvedBy(trials)} S={S} judged={judged} attempts={attempts} onOpen={onOpen} sample={sample} knowledge={knowledge} />}
+        {grid && <Solved p={t.pairs!} sides={sides} by={solvedBy(trials)} S={S} judgesDecide={judgesDecide} attempts={attempts} tries={tries} onOpen={onOpen} sample={sample} knowledge={knowledge} />}
         {metrics.map((metric) => {
           const values = sides.map((s) => S[s.m.key]?.[metric.key] ?? null);
           const max = metric.max ?? (Math.max(...values.map((v) => v ?? 0)) || 1);
@@ -112,16 +117,18 @@ const CARDS: Record<number, string> = { 1: "grid-cols-1", 2: "grid-cols-2", 3: "
 
 /** What each model solved on the headline's PRs, big, with its cost per solved task. The solve rate,
  *  its 95% range and each PR's result stay in a details row under it. */
-function Solved({ p, sides: shown, by, S, judged, attempts, onOpen, sample, knowledge }: {
-  p: Paired; sides: Side[]; by: Map<string, Map<string, boolean>>; S: Record<string, Summary>; judged: boolean; attempts: number;
+function Solved({ p, sides: shown, by, S, judgesDecide, attempts, tries, onOpen, sample, knowledge }: {
+  p: Paired; sides: Side[]; by: Map<string, Map<string, boolean>>; S: Record<string, Summary>; judgesDecide: boolean; attempts: number; tries: number;
   onOpen?: (taskId: string) => void; sample?: string | null; knowledge: boolean;
 }) {
   const k = (text: string) => say(text, knowledge);
   // How to read the rates, said only once someone opens them.
   const notes: [string, string][] = [
-    ["Single pass", knowledge
-      ? "Read these rates as a floor. Each answer is one reply, with no second try, no questions back and no tools. In real work someone reads the draft and asks for changes."
-      : "Read these rates as a floor. Each attempt is one pass with no second try and no human review, and the agent never sees the PR's tests or reaches GitHub or package registries. In real work a developer reviews the change, runs the tests and sends the agent back for another pass."],
+    knowledge
+      ? ["Single pass", "Read these rates as a floor. Each answer is one reply, with no second try, no questions back and no tools. In real work someone reads the draft and asks for changes."]
+      : tries > 1
+        ? [`Up to ${tries} tries`, `Read these rates as a floor. An attempt the model fails runs again from scratch, up to ${tries} tries, and is solved if any try solves it; its cost and time include every try. The agent never learns why a try failed, gets no human review, and never sees the PR's tests or reaches GitHub or package registries. In real work a developer reviews the change, runs the tests and tells the agent what to fix.`]
+        : ["Single pass", "Read these rates as a floor. Each attempt is one pass with no second try and no human review, and the agent never sees the PR's tests or reaches GitHub or package registries. In real work a developer reviews the change, runs the tests and sends the agent back for another pass."],
     ...(sample ? [["Small sample", sample] as [string, string]] : []),
   ];
   // Solved by both of the headline's models first, then by one, so the list reads like the figures above it.
@@ -143,7 +150,7 @@ function Solved({ p, sides: shown, by, S, judged, attempts, onOpen, sample, know
         <p className="mt-3 max-w-[34ch] text-[14px] leading-5 text-muted-foreground">
           {knowledge
             ? "Solved = the judges found every point on the task's checklist met, and nothing wrong or made up. The model sees only the request and its documents."
-            : <>Solved = the PR's own hidden tests pass{judged ? " and the judges agree" : ""}. The model never sees the tests or the merged diff.</>}
+            : <>Solved = the PR's own hidden tests pass{judgesDecide ? " and the judges agree" : ""}. The model never sees the tests or the merged diff.</>}
           {attempts > 1 ? k(" A PR counts as solved when at least half its attempts were.") : ""}
         </p>
       </div>
@@ -226,7 +233,7 @@ function Solved({ p, sides: shown, by, S, judged, attempts, onOpen, sample, know
 }
 
 /** One PR's line: opens its attempts on the page, or the PR on GitHub where the page can't. */
-function PullRow({ task, onOpen, children }: { task: Task; onOpen?: (taskId: string) => void; children: React.ReactNode }) {
+export function PullRow({ task, onOpen, children }: { task: Task; onOpen?: (taskId: string) => void; children: React.ReactNode }) {
   const body = (
     <>
       <span className="w-36 shrink-0 truncate font-mono text-[12px] text-muted-foreground">{task.repo ? `${task.repo.split("/").pop()}#${task.pr}` : task.category}</span>

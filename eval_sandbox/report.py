@@ -1,12 +1,19 @@
 """One-page report for a finished run: report.json plus a self-contained report.html.
 
 Definitions:
-- An attempt is *valid* unless setup, the harness, the provider, the verifier or the
-  judge broke. Invalid attempts are reported separately and never count as failures.
+- An attempt is *valid* unless setup, the harness, the provider or the verifier broke
+  (or, in a run from before the judges only reviewed, the judges). Invalid attempts are
+  reported separately and never count as failures.
+- *Solved* means the PR's hidden tests passed. On a run with judges, their verdict and the
+  problems they found are a review shown beside that, never part of it. A run recorded
+  before then (its judge has no "review") needed the judges' pass too.
 - *Solve rate* (pass@1) is solved attempts / valid attempts.
 - *Solved at least once* (pass@k) counts tasks with at least one solved attempt.
 - *Cost per solved task* is everything spent on valid attempts / solved attempts, so a
   model that fails often pays for its failures.
+- An attempt may take several *tries* (run.json's `tries`, the same for every model): a try the
+  model fails is run again from scratch, and the attempt is solved if any try solves it. Its cost
+  and time are those of every try, so a solve on a later try pays for the tries before it.
 """
 from __future__ import annotations
 
@@ -18,8 +25,8 @@ from pathlib import Path
 
 from . import knowledge
 from .causes import sentence
-from .config import redact_known
-from .runner import ANSI
+from .config import Model, redact_known
+from .runner import ANSI, escalation_step, tries_left
 from .tasks import DEFAULT_TASKS
 from .tasks import load as load_task
 
@@ -69,28 +76,44 @@ def busy_seconds(spans: list[tuple[datetime, datetime]]) -> float:
     return total
 
 
+def tries_of(t: dict) -> list[dict]:
+    """Each try of an attempt, oldest first: the ones its model failed before (earlier_tries), then the last.
+    An attempt from before tries were recorded is its one try."""
+    return [*(t.get("earlier_tries") or []), t]
+
+
+def working(agent: dict) -> float | None:
+    """Agent time without the waits on provider rate limits (see trial_record)."""
+    return agent.get("working_seconds", agent.get("seconds"))
+
+
+def per_attempt(t: dict, value) -> float | None:
+    """`value(agent)` added up over an attempt's tries; None when no try has it."""
+    known = [v for v in (value(x.get("agent") or {}) for x in tries_of(t)) if v is not None]
+    return sum(known) if known else None
+
+
 def summarize_timing(trials: list[dict], started_at: str | None = None) -> dict:
     """Elapsed is wall clock while attempts ran, plus the setup before the first one.
 
     Parallel attempts count once, and a stopped run's idle time before it was resumed
-    not at all. Summed agent time can overlap across trials.
+    not at all. Summed agent time can overlap across trials. An attempt's tries each count.
     """
-    spans = [(datetime.fromisoformat(t["started_at"]), datetime.fromisoformat(t["finished_at"]))
-             for t in trials if t.get("started_at") and t.get("finished_at")]
+    tries = [x for t in trials for x in tries_of(t)]
+    spans = [(datetime.fromisoformat(x["started_at"]), datetime.fromisoformat(x["finished_at"]))
+             for x in tries if x.get("started_at") and x.get("finished_at")]
     first = min((s for s, _ in spans), default=None)
     start = datetime.fromisoformat(started_at) if started_at else first
     finish = max((f for _, f in spans), default=None)
-    complete = len(spans) == len(trials)
+    complete = len(spans) == len(tries)
     lead = max(0.0, (first - start).total_seconds()) if first and start else 0.0
-    working = [(t.get("agent") or {}).get("working_seconds", (t.get("agent") or {}).get("seconds"))
-               for t in trials]
-    known = [seconds for seconds in working if seconds is not None]
+    known = [seconds for x in tries if (seconds := working(x.get("agent") or {})) is not None]
     return {
         "started_at": start.isoformat() if start else None,
         "finished_at": finish.isoformat() if finish else None,
         "elapsed_seconds": lead + busy_seconds(spans) if complete and spans else None,
         "total_working_seconds": sum(known) if known else None,
-        "timed_attempts": len(known),
+        "timed_attempts": sum(all(working(x.get("agent") or {}) is not None for x in tries_of(t)) for t in trials),
         "attempts": len(trials),
     }
 
@@ -98,13 +121,16 @@ def summarize_timing(trials: list[dict], started_at: str | None = None) -> dict:
 def summarize(trials: list[dict]) -> dict:
     valid = [t for t in trials if t["outcome"] in ("solved", "failed")]
     solved = [t for t in valid if t["outcome"] == "solved"]
-    cost = sum((t.get("agent") or {}).get("cost_usd") or 0 for t in valid)
-    priced = all((t.get("agent") or {}).get("cost_usd") is not None for t in valid)
+    every_try = [x for t in valid for x in tries_of(t)]
+    agent = [(x.get("agent") or {}) for x in every_try]  # each try's, failed tries included
+    cost = sum(a.get("cost_usd") or 0 for a in agent)
+    priced = all(a.get("cost_usd") is not None for a in agent)
     by_task = defaultdict(list)
     for t in valid:
         by_task[t["task_id"]].append(t)
-    agent = [(t.get("agent") or {}) for t in valid]
-    tokens = [a.get("tokens") or {} for a in agent]
+    tokens = [{k: per_attempt(t, lambda a, k=k: (a.get("tokens") or {}).get(k)) or 0
+               for k in ("input", "cached_input", "cache_write", "output")} for t in valid]
+    solved_on = [sum((t.get("try") or 1) == n for t in solved) for n in range(1, max((t.get("try") or 1 for t in solved), default=0) + 1)]
     return {
         "attempts": len(trials), "valid": len(valid), "invalid": len(trials) - len(valid),
         "timing": summarize_timing(trials),
@@ -115,20 +141,26 @@ def summarize(trials: list[dict]) -> dict:
         "cost_usd": cost if priced else None,
         "cost_per_attempt": cost / len(valid) if valid and priced else None,
         "cost_per_solved": cost / len(solved) if solved and priced else None,
-        "median_seconds": median(a.get("working_seconds", a.get("seconds")) for a in agent),
-        "median_seconds_with_waits": median(a.get("seconds") for a in agent),
-        "rate_limited_attempts": sum(1 for a in agent if a.get("rate_limited_retries")),
-        "median_turns": median(a.get("num_turns") for a in agent),
-        "mean_output_tokens": statistics.mean(t.get("output", 0) for t in tokens) if tokens else None,
-        "mean_input_tokens": statistics.mean(t.get("input", 0) + t.get("cached_input", 0) + t.get("cache_write", 0)
+        # Per try, for estimating runs with another number of tries (app.estimates).
+        "tries": len(every_try),
+        "cost_per_try": cost / len(every_try) if every_try and priced else None,
+        "median_seconds_per_try": median(working(a) for a in agent),
+        # How many solved attempts each try solved: [on try 1, on try 2, ...].
+        "solved_on": solved_on,
+        "median_seconds": median(per_attempt(t, working) for t in valid),
+        "median_seconds_with_waits": median(per_attempt(t, lambda a: a.get("seconds")) for t in valid),
+        "rate_limited_attempts": sum(1 for t in valid if per_attempt(t, lambda a: a.get("rate_limited_retries"))),
+        "median_turns": median(per_attempt(t, lambda a: a.get("num_turns")) for t in valid),
+        "mean_output_tokens": statistics.mean(t["output"] for t in tokens) if tokens else None,
+        "mean_input_tokens": statistics.mean(t["input"] + t["cached_input"] + t["cache_write"]
                                              for t in tokens) if tokens else None,
         "agent_timeouts": sum(1 for a in agent if a.get("timed_out")),
         # Attempts stopped at the time limit: cost rebuilt from the log; "partial" ones
         # are missing some output tokens, so the total is a slight undercount.
         "rebuilt_cost_attempts": sum(1 for a in agent if str(a.get("cost_source")).startswith("rebuilt")),
         "partial_cost_attempts": sum(1 for a in agent if a.get("cost_source") == "rebuilt-partial"),
-        "judge_disagreements": sum(1 for t in valid if (t.get("tests") or {}).get("passed")
-                                   and (t.get("judge") or {}).get("verdict") == "fail"),
+        "judge_disagreements": sum(1 for x in every_try if (x.get("tests") or {}).get("passed")
+                                   and (x.get("judge") or {}).get("verdict") == "fail"),
     }
 
 
@@ -137,11 +169,11 @@ def trial_record(trial_dir: Path) -> dict | None:
     if not path.is_file():
         return None
     r = json.loads(path.read_text())
-    agent = r.get("agent") or {}
-    if agent.get("seconds") is not None:  # time spent backing off from rate limits is the provider's, not the model's
-        agent["working_seconds"] = max(agent["seconds"] - (agent.get("retry_wait_seconds") or 0), 0)
+    agent = with_working(r.get("agent") or {})
+    earlier = [{**x, "agent": with_working(dict(x.get("agent") or {}))} for x in r.get("earlier_tries") or []]
     return {
         "trial": r["trial"], "task_id": r["task_id"], "model": r["model"], "attempt": r["attempt"],
+        **({"try": r.get("try") or 1, "earlier_tries": earlier} if earlier or (r.get("try") or 1) > 1 else {}),
         "outcome": r["outcome"], "invalid_reason": r.get("invalid_reason"),
         "started_at": r.get("started_at"), "finished_at": r.get("finished_at"),
         "agent": {k: agent.get(k) for k in ("seconds", "working_seconds", "api_retries", "rate_limited_retries",
@@ -155,6 +187,12 @@ def trial_record(trial_dir: Path) -> dict | None:
         "step": r.get("step"), "cause": sentence(r),
         "log": tail(trial_dir / r["log"], 80) if r.get("log") and ".." not in r["log"] else None,
     }
+
+
+def with_working(agent: dict) -> dict:
+    if agent.get("seconds") is not None:  # time spent backing off from rate limits is the provider's, not the model's
+        agent["working_seconds"] = max(agent["seconds"] - (agent.get("retry_wait_seconds") or 0), 0)
+    return agent
 
 
 def build_data(job_dir: Path) -> dict:
@@ -209,15 +247,114 @@ def build_data(job_dir: Path) -> dict:
     return {"generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "run": meta, "models": models, "summary": per_model, "slices": slices,
             "timing": summarize_timing(trials, meta.get("created_at")),
-            "tasks": list(task_meta.values()), "trials": trials,
-            "complete": len(trials) == len(meta.get("tasks", [])) * len(models) * meta.get("attempts", 1)}
+            "tasks": list(task_meta.values()), "trials": trials, "judging": judging(trials),
+            "complete": len(trials) == len(meta.get("tasks", [])) * len(models) * meta.get("attempts", 1),
+            **escalated(meta, trials, per_model)}
+
+
+def escalated(meta: dict, trials: list[dict], summary: dict[str, dict]) -> dict:
+    """An escalation run's own part of its report: `escalation`, and `complete` once every task has finished
+    (solved, or the last model has had its turn). Nothing for a run that sends every task to every model."""
+    if not meta.get("escalation"):
+        return {}
+    data = escalation(meta, trials, summary)
+    return {"escalation": data, "complete": data["remaining"] == 0}
+
+
+def escalation(meta: dict, trials: list[dict], summary: dict[str, dict]) -> dict:
+    """What an escalation run did with each task, cheapest model first: which models tried it and which solved it,
+    how many each model solved, what the run cost, and what running every model on every task would have:
+    the cost of the attempts that ran plus an estimate for those that didn't (`every_model`). The estimate for a
+    model is the page's estimate when the run started (from earlier runs), else its cost per try in this run times
+    the tries an attempt takes at its solve rate here, else a model of this run's scaled by output token price.
+    Not its mean per attempt in this run: a model above the first ran only the tasks the ones below failed, the
+    hard ones, which take every try. A cost counts every try of every attempt that ran, attempts not scored
+    included. A task whose climb ended on an attempt that wasn't scored is `not_scored`, not unsolved."""
+    plan = meta["escalation"]
+    specs = {m["key"]: m for m in meta.get("models") or []}
+    ladder = [k for k in plan["ladder"] if k in specs]
+    tries = meta.get("tries", 1)
+    first = {(t["task_id"], t["model"]): t for t in trials if (t.get("attempt") or 1) == 1}
+    rows, solved_by, tried, unrun = [], dict.fromkeys(ladder, 0), dict.fromkeys(ladder, 0), dict.fromkeys(ladder, 0)
+    spent, priced = 0.0, True
+    for task_id in meta.get("tasks") or []:
+        ran = {k: t for k in ladder if (t := first.get((task_id, k)))}
+        winner = next((k for k in ladder if ran.get(k, {}).get("outcome") == "solved"), None)
+        done = bool(ladder) and escalation_step(ladder, ran, tries) is None  # a lost attempt waits for a resume
+        rows.append({"task_id": task_id, "solved_by": winner, "done": done,
+                     "steps": [{"model": k, "outcome": t["outcome"],
+                                **({"invalid_reason": t["invalid_reason"]} if t.get("invalid_reason") else {})}
+                               for k, t in ran.items()]})
+        if winner:
+            solved_by[winner] += 1
+        for k in ladder:
+            if k not in ran:
+                unrun[k] += 1
+                continue
+            tried[k] += 1
+            costs = [(x.get("agent") or {}).get("cost_usd") for x in tries_of(ran[k])]
+            if None in costs and ran[k]["outcome"] in ("solved", "failed"):
+                priced = False  # a scored attempt without a price: the total isn't known
+            spent += sum(c or 0 for c in costs)
+
+    def estimate(key: str) -> tuple[float | None, str | None]:
+        if (each := (plan.get("cost_per_attempt") or {}).get(key)) is not None:
+            return each, "earlier runs"
+        s = summary.get(key) or {}
+        if (each := s.get("cost_per_try")) is not None and s.get("tries"):
+            rate = (s.get("solved") or 0) / s["tries"]  # each try after the first runs only if the ones before failed
+            return each * sum((1 - rate) ** n for n in range(tries)), "this run"
+        mine = output_price(specs[key])
+        for base in ladder:  # a model of this run, scaled by the two models' output token price
+            theirs, each = output_price(specs[base]), (summary.get(base) or {}).get("cost_per_attempt")
+            if mine and theirs and each is not None:
+                return each * mine / theirs, "prices"
+        return None, None
+
+    estimates = {}
+    for key in ladder:
+        each, source = estimate(key) if unrun[key] else (None, None)
+        estimates[key] = {"attempts": unrun[key], "cost_per_attempt": each, "source": source}
+    known = all(e["cost_per_attempt"] is not None for e in estimates.values() if e["attempts"])
+    guessed = sum(e["attempts"] * e["cost_per_attempt"] for e in estimates.values() if e["attempts"]) if known else None
+    cost = spent if priced else None
+    every = cost + guessed if cost is not None and guessed is not None else None
+    remaining = sum(not r["done"] for r in rows)
+    ended = [r for r in rows if r["done"] and not r["solved_by"]]
+    not_scored = sum(bool(r["steps"]) and r["steps"][-1]["outcome"] == "invalid" for r in ended)
+    return {"ladder": ladder, "tasks": rows, "solved_by": solved_by, "tried": tried,
+            "unsolved": len(ended) - not_scored, "not_scored": not_scored, "remaining": remaining,
+            "cost_usd": cost,
+            "every_model": {"cost_usd": every, "estimated_usd": guessed, "estimated_attempts": sum(unrun.values()),
+                            "estimates": estimates},
+            # Only once every task has finished: a stopped run's estimate covers attempts that may yet run.
+            "saving": 1 - cost / every if every and not remaining else None}
+
+
+def output_price(spec: dict) -> float | None:
+    """A model's price per million output tokens, from its entry in run.json."""
+    model = Model.from_dict(spec)
+    return (model.rate_for(model.model) or {}).get("output")
+
+
+def judging(trials: list[dict]) -> dict[str, dict]:
+    """What the judges' priced answers cost in this run, by judge model: {model: {"answers", "cost_usd"}}.
+    The page prices a new run's judges from the latest run that measured each (app.App.measured)."""
+    found: dict[str, dict] = {}
+    for t in trials:
+        verdict = t.get("judge") or {}
+        for vote in [*(verdict.get("panel") or []), *([verdict["chair"]] if verdict.get("chair") else [])]:
+            if vote.get("model") and vote.get("cost_usd") is not None:
+                each = found.setdefault(vote["model"], {"answers": 0, "cost_usd": 0.0})
+                each["answers"] += 1
+                each["cost_usd"] = round(each["cost_usd"] + vote["cost_usd"], 6)
+    return found
 
 
 def knowledge_tasks(meta: dict) -> dict[str, dict]:
-    """A knowledge-work run's tasks as the report shows them: the request, its documents and checklist."""
     try:
         sample = knowledge.load(Path((meta.get("request") or {}).get("knowledge_tasks") or knowledge.DEFAULT_TASKS))
-    except SystemExit:  # the file moved or broke since: the last report's copy stands in
+    except SystemExit:
         return {}
     return {t.id: {**t.as_dict(), "repo": "", "instruction": t.request} for t in sample.tasks}
 

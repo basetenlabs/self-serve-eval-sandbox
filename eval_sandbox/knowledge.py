@@ -1,15 +1,3 @@
-"""Knowledge-work evals: the everyday requests people bring to a chat model at work, graded by the judges.
-
-A task is a request a colleague might send (reply to a customer, check an expense report, summarize an
-outage), the documents it needs and a checklist of what a good answer gets right. Each model answers
-once through its own API, with no tools and no sandbox, and the judge panel grades the answer against
-the checklist and the documents. Answers land in the same trials/<task>__<model>__<n>/result.json a
-coding attempt writes, so the page, the board and the report read them the way they read code: an
-answer the judges pass counts as solved, and its cost is what the answer cost.
-
-The sample, configs/knowledge_tasks.toml, is about a made-up company. To evaluate your own work, write
-tasks in the same shape and pass --knowledge-tasks.
-"""
 from __future__ import annotations
 
 import contextlib
@@ -32,9 +20,9 @@ from .config import ROOT
 from .rundir import forget, now, write_json
 
 DEFAULT_TASKS = ROOT / "configs" / "knowledge_tasks.toml"
-ANSWER_TIMEOUT = 300  # seconds for one answer: a reasoning model at high effort can think for minutes
+ANSWER_TIMEOUT = 300
 TRIES = 5
-PROMPT_VERSION = 2  # 2: the judges read the company and date the model was given
+PROMPT_VERSION = 2
 
 SYSTEM = """You are an assistant at {company}. A colleague brings you a work request with the documents it
 needs. Today is {today}.
@@ -79,7 +67,7 @@ class Task:
     category: str
     request: str
     checklist: list[str]
-    documents: list[dict] = field(default_factory=list)  # [{"name", "text"}]
+    documents: list[dict] = field(default_factory=list)
 
     def as_dict(self) -> dict:
         return {"id": self.id, "title": self.title, "category": self.category, "request": self.request,
@@ -96,12 +84,10 @@ class Sample:
         return SYSTEM.format(company=self.company, today=self.today)
 
     def context(self) -> str:
-        """What the judges need of the model's setting: where it works and what day it is there."""
         return f"The model works at {self.company}. Today, for this request, is {self.today}."
 
 
 def load(path: Path = DEFAULT_TASKS) -> Sample:
-    """The tasks in a knowledge tasks file, or SystemExit saying what's wrong with it."""
     try:
         data = tomllib.loads(Path(path).read_text())
     except (OSError, tomllib.TOMLDecodeError) as exc:
@@ -124,8 +110,6 @@ def load(path: Path = DEFAULT_TASKS) -> Sample:
 
 
 def only(sample: Sample, ids: list[str] | None) -> Sample:
-    """`sample` with just the tasks `ids` names, in the file's order (all of them when `ids` is empty), or
-    SystemExit naming any id the file doesn't have."""
     if not ids:
         return sample
     if unknown := sorted(set(ids) - {t.id for t in sample.tasks}):
@@ -134,7 +118,6 @@ def only(sample: Sample, ids: list[str] | None) -> Sample:
 
 
 def summary(path: Path = DEFAULT_TASKS) -> dict:
-    """The sample as the page shows it: how many tasks, in which categories, and what each one asks and checks."""
     try:
         sample = load(path)
     except SystemExit:
@@ -146,13 +129,11 @@ def summary(path: Path = DEFAULT_TASKS) -> dict:
 
 
 def prompt(task: Task) -> str:
-    """What the model reads: the request, then each document under its name."""
     documents = "\n\n".join(f"### {d['name']}\n\n{d['text']}" for d in task.documents)
     return f"## Request\n\n{task.request}" + (f"\n\n## Documents\n\n{documents}" if documents else "")
 
 
 def evidence(task: Task, answer: str, context: str = "") -> str:
-    """What every judge reads: the model's setting, what it read, the checklist and the answer."""
     checklist = "\n".join(f"{i}. {item}" for i, item in enumerate(task.checklist, 1))
     setting = f"## Setting\n\n{context}\n\n" if context else ""
     return f"{setting}{prompt(task)}\n\n## Checklist\n\n{checklist}\n\n## The model's answer\n\n{answer.strip()}"
@@ -163,15 +144,11 @@ def grade(panel: config.Panel, task: Task, answer: str, context: str = "") -> di
                                                          "rubric": "knowledge"}, GRADE, CHAIR)
 
 
-# ---------- answering ----------
-
 def answer(model: config.Model, system: str, user: str) -> dict:
-    """{"text", "tokens", "cost_usd"} from one call to the model's API, or {"error"}."""
     return answer_claude(model, system, user) if model.provider == "anthropic" else answer_chat(model, system, user)
 
 
 def answer_chat(model: config.Model, system: str, user: str) -> dict:
-    """An OpenAI or Baseten model through Chat Completions, at the model's reasoning effort."""
     env = config.API_KEYS.get(model.provider)
     key = os.environ.get(env or "")
     if not key:
@@ -203,14 +180,13 @@ def answer_chat(model: config.Model, system: str, user: str) -> dict:
                 break
             if exc.code == 429 and (after := exc.headers.get("retry-after", "")).isdigit():
                 wait = min(int(after), 120)
-        except (OSError, ValueError, KeyError, IndexError) as exc:  # a timeout, a dropped connection, an empty answer
+        except (OSError, ValueError, KeyError, IndexError) as exc:
             last = str(exc) or type(exc).__name__
         time.sleep(wait)
     return {"error": last}
 
 
 def answer_claude(model: config.Model, system: str, user: str) -> dict:
-    """A Claude model through Claude Code in print mode with no tools: the same credential the coding runs use."""
     exe, credential = shutil.which("claude"), config.claude_credential()
     if not exe or not credential:
         return {"error": "Claude Code isn't installed" if not exe else f"no Claude credential: {config.CLAUDE_CREDENTIAL_HELP}"}
@@ -240,14 +216,11 @@ def answer_claude(model: config.Model, system: str, user: str) -> dict:
     return {"error": last}
 
 
-# ---------- a run ----------
-
 def trial_name(task: Task, model: config.Model, attempt: int) -> str:
     return f"{task.id}__{model.key}__{attempt}"
 
 
 def pending(sample: Sample, models: list[config.Model], attempts: int, job_dir: Path) -> list[tuple]:
-    """Answers not given yet in job_dir, or not scored (a provider or the judges failed), attempt-major."""
     todo = []
     for attempt in range(1, attempts + 1):
         for task in sample.tasks:
@@ -264,7 +237,6 @@ def pending(sample: Sample, models: list[config.Model], attempts: int, job_dir: 
 
 def attempt(sample: Sample, task: Task, model: config.Model, number: int, job_dir: Path,
             panel: config.Panel | None) -> dict:
-    """One model's answer to one task, graded. Writes the trial's stage.json as it goes and its result.json."""
     folder = job_dir / "trials" / trial_name(task, model, number)
     folder.mkdir(parents=True, exist_ok=True)
     for stale in ("answer.md", "error.log"):
@@ -299,18 +271,13 @@ def attempt(sample: Sample, task: Task, model: config.Model, number: int, job_di
             result["outcome"] = "solved" if verdict["verdict"] == "pass" else "failed"
     result["finished_at"] = now()
     write_json(folder / "result.json", result)
-    forget(folder)  # a resumed run's older copies, when transcripts were kept then
+    forget(folder)
     live.unlink(missing_ok=True)
     return result
 
 
 def run(sample: Sample, models: list[config.Model], attempts: int, job_dir: Path, panel: config.Panel | None,
         concurrency: int, on_result=None) -> None:
-    """Every pending answer, `concurrency` at once and each model within its own max_concurrent.
-
-    Daemon threads, so Ctrl-C or the page's Stop ends the run at once: an answer cut off mid-call
-    leaves no result.json, so a resumed run asks again.
-    """
     todo = pending(sample, models, attempts, job_dir)
     work, done = queue.Queue(), queue.Queue()
     for item in todo:
@@ -326,7 +293,7 @@ def run(sample: Sample, models: list[config.Model], attempts: int, job_dir: Path
             with limits[model.key]:
                 try:
                     done.put(attempt(sample, task, model, number, job_dir, panel))
-                except Exception as exc:  # noqa: BLE001 - one broken answer must not stop the run
+                except Exception as exc:  # noqa: BLE001
                     result = {"trial": trial_name(task, model, number), "task_id": task.id, "model": model.key,
                               "attempt": number, "kind": "knowledge", "outcome": "invalid",
                               "invalid_reason": "runner-error", "step": "runner", "finished_at": now(),

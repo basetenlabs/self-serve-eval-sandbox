@@ -5,7 +5,7 @@
     pr-eval run owner/repo              the same from the terminal: PRs -> check -> models -> report
     pr-eval run <PR link> <PR link>     exactly these pull requests (or owner/repo#123)
     pr-eval run                         the sample tasks instead of a repository
-    pr-eval run --quick                 the quick sample: ten PostHog PRs, about 35 minutes
+    pr-eval run --quick                 the quick sample: 11 PostHog PRs, about 35 minutes
     pr-eval run --knowledge             the knowledge-work tasks, answered once by each model through its API
 
 (Not `eval`: that is a shell builtin, so a command by that name can never be called.)
@@ -41,13 +41,20 @@ def wanted(args) -> tuple[list[str], dict[str, list[int]]]:
 
 
 def cmd_run(args) -> int:
+    if args.tries is not None and args.tries < 1:
+        sys.exit("--tries is at least 1 (1 means no second try)")
     if args.resume:
         # A resumed run keeps its own tasks. --attempts may grow it and --models may add
         # models, so a new model is compared on the same tasks without rerunning the others.
         job = pipeline.Job(args.resume)
-        if job.meta.get("kind") != "knowledge":  # a knowledge-work run has no sandboxes to restore
+        if job.meta.get("kind") != "knowledge":
             pipeline.restore_execution(job.meta, runner.Settings())
         keys, added = pipeline.resumed_models(job.meta, args.models)
+        if args.escalate and not job.meta.get("escalation"):
+            sys.exit("--escalate is for a new run: this one sends every task to every model")
+        if job.meta.get("escalation") and (added or (args.attempts or 1) > 1
+                                           or (args.tries or 0) > job.meta.get("tries", 1)):
+            sys.exit("An escalation run keeps its models, its tries and one attempt each: start a new run to change them")
         try:
             models, judge = pipeline.preflight(keys, pipeline.resumed_judge(job.meta, args.judge), args.models_config)
         except SystemExit as exc:
@@ -55,25 +62,36 @@ def cmd_run(args) -> int:
             raise
         job.meta["models"] += [m.as_dict() for m in models if m.key in added]
         job.meta["attempts"] = max(args.attempts or 0, job.meta.get("attempts", 1))
+        # A run keeps its tries (one, for runs from before tries were recorded) unless --tries raises them.
+        job.meta["tries"] = max(args.tries or 0, job.meta.get("tries", 1))
         job.save()
     else:
         repos, pulls = wanted(args)
-        models, judge = pipeline.preflight(args.models or pipeline.DEFAULT_MODELS, args.judge, args.models_config,
-                                           judges_checked=args.judges_checked)
+        models, judge = pipeline.preflight(args.models or pipeline.DEFAULT_MODELS, args.judge or "default", args.models_config)
         if args.quick and (args.repos or args.task):
             sys.exit("--quick is the quick sample; it doesn't take repositories or --task")
-        if args.knowledge and (args.repos or args.quick):
-            sys.exit("--knowledge runs the knowledge-work tasks; it doesn't take repositories or --quick")
+        if args.knowledge and (args.repos or args.quick or args.escalate):
+            sys.exit("--knowledge runs the knowledge-work tasks; it doesn't take repositories, --quick or --escalate")
         if args.knowledge and not judge:
             sys.exit("--knowledge needs the judges: they are what grades each answer against its checklist")
         if args.knowledge:
-            knowledge.only(knowledge.load(args.knowledge_tasks), args.task)  # a broken file or id fails here, before the run exists
+            knowledge.only(knowledge.load(args.knowledge_tasks), args.task)
         request = pipeline.Request(repos=repos, prs=args.pr, pulls=pulls, limit=args.limit, since=args.since, setup=args.setup,
                                    test=args.test, language=args.language, max_lines=args.max_lines, task_ids=args.task,
                                    quick=args.quick, knowledge=args.knowledge,
                                    knowledge_tasks=str(args.knowledge_tasks.resolve()) if args.knowledge else None)
-        job = pipeline.new_job(request, models, judge, attempts=args.attempts or 1, name=args.name,
-                               jobs_dir=args.jobs, image=args.image, tasks_dir=args.tasks, region=args.region)
+        plan = None
+        if args.escalate:
+            if len({m.key for m in models}) < 2:
+                sys.exit(pipeline.ESCALATE_NEEDS)
+            if (args.attempts or 1) > 1:
+                sys.exit("--escalate runs one attempt per model; leave out --attempts")
+            plan = pipeline.escalation_plan(models, request, args.jobs, args.models_config)
+            print("cheapest model first: " + " -> ".join(plan["ladder"]))
+        job = pipeline.new_job(request, models, judge, attempts=args.attempts or 1,
+                               tries=args.tries or pipeline.DEFAULT_TRIES, name=args.name,
+                               jobs_dir=args.jobs, image=args.image, tasks_dir=args.tasks, region=args.region,
+                               harness=args.harness, escalation=plan)
     print(f"run {job.id} -> {job.path}")
     settings = runner.Settings(image=args.image, concurrency=args.concurrency, memory=args.memory,
                                region=args.region, agent_timeout=args.agent_timeout,
@@ -101,9 +119,9 @@ def cmd_collect(args) -> int:
 def cmd_validate(args) -> int:
     pipeline.ensure_image(args.image)
     selected = tasks.discover(args.tasks, args.task)
-    # The panel's chair also checks that each request says enough to pass its tests.
+    # With --judge, the panel's chair also checks that each request says enough to pass its tests.
     settings = runner.Settings(image=runtime.resolve_image(args.image), concurrency=args.concurrency,
-                               judge=config.load()[1])
+                               judge=config.load()[1] if args.judge else None)
     counts: dict[str, int] = {}
 
     def checked(record, done, total):
@@ -121,15 +139,17 @@ def cmd_rejudge(args) -> int:
     _, judge = config.load(args.models_config)
     if args.judge:
         judge = judge.only(args.judge)
-    if problem := judge.problem():
-        sys.exit(problem)
+        if problem := judge.problem():
+            sys.exit(problem)
+    elif not (judge := pipeline.judges_here(judge)):
+        sys.exit("no judge can run here: set a key for one of them (configs/models.toml lists them)")
     meta = json.loads((args.job / "run.json").read_text())
     tasks_dir = Path(meta.get("tasks_dir") or tasks.DEFAULT_TASKS)
     changed = runner.rejudge(args.job, tasks_dir, judge, concurrency=args.concurrency, force=args.force)
     flips = [c for c in changed if c["before"] != c["after"]]
     for c in flips:
         print(f"{c['trial']}: {c['before']} -> {c['after']} ({c['reason']})")
-    print(f"regraded {len(changed)} attempt(s) with {judge.label}; {len(flips)} changed outcome")
+    print(f"reviewed {len(changed)} attempt(s) with {judge.label}; {len(flips)} changed outcome")
     print(report.build(args.job))
     return 0
 
@@ -170,10 +190,11 @@ def add_task_options(p: argparse.ArgumentParser, limit_help: str) -> None:
     p.add_argument("--limit", type=int, default=pipeline.DEFAULT_LIMIT, help=limit_help)
     p.add_argument("--pr", type=int, action="append", help="this PR number; repeatable (one repository)")
     p.add_argument("--since", help="only PRs merged on or after this date (YYYY-MM-DD)")
-    p.add_argument("--setup", help="command that installs dependencies (Go and Python have a default)")
-    p.add_argument("--test", help="command that runs the tests; {test_files} becomes the PR's changed test files")
+    p.add_argument("--setup", help="command that installs dependencies (default: worked out when the run starts)")
+    p.add_argument("--test", help="command that runs the tests; {test_files} becomes the PR's changed test files "
+                                  "(default: worked out when the run starts)")
     p.add_argument("--language", help="override the repository's language as GitHub reports it")
-    p.add_argument("--quick", action="store_true", help="the quick sample: ten PostHog pull requests (configs/quick_tasks.toml)")
+    p.add_argument("--quick", action="store_true", help="the quick sample: 11 PostHog pull requests, 10 small and 1 large (configs/quick_tasks.toml)")
     p.add_argument("--max-lines", type=int, default=tasks.DEFAULT_MAX_LINES,
                    help=f"when picking recent PRs, skip ones that change more lines than this (default {tasks.DEFAULT_MAX_LINES}; --pr allows up to {tasks.MAX_LINES})")
 
@@ -196,7 +217,15 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--models", type=csv, help=f"comma-separated keys from configs/models.toml (default "
                    f"{','.join(pipeline.DEFAULT_MODELS)}; with --resume, models to add to the run)")
     r.add_argument("--attempts", type=int, help="attempts per task and model (default 1; on --resume, raises the run's count)")
+    r.add_argument("--tries", type=int, help=f"tries per attempt: a try the model fails is run again from scratch, and "
+                   f"the attempt is solved if any try solves it; every model gets the same (default {pipeline.DEFAULT_TRIES}; "
+                   "1 = no second try; on --resume, raises the run's count)")
+    r.add_argument("--escalate", action="store_true",
+                   help="cheapest model first: each task goes to the cheapest of --models (by measured cost per attempt, "
+                        "else token price), and to the next one up only if the ones below didn't solve it; one attempt each")
     r.add_argument("--resume", type=Path, help="finish a stopped run in this job directory")
+    r.add_argument("--harness", choices=runner.HARNESSES, default=runner.pi.NAME,
+                   help="the coding agent every model runs in (default pi; a resumed run keeps its own)")
     r.add_argument("--name", help="run id (default: the repository's name and the time)")
     r.add_argument("--task", action="append", help="run exactly this task folder's id (with --knowledge, a task id from "
                    "the tasks file); repeatable")
@@ -205,9 +234,12 @@ def main(argv: list[str] | None = None) -> int:
                         "and the judges grade the answer against the task's checklist")
     r.add_argument("--knowledge-tasks", type=Path, default=knowledge.DEFAULT_TASKS,
                    help="the knowledge tasks file for --knowledge (default configs/knowledge_tasks.toml)")
-    r.add_argument("--judge", default="default", help="'none' to score on tests only, or one judge's model id to grade with it alone")
-    # The page passes it: it checked the judges just before, and asking again held up each start by 1.6-3.5 s.
-    r.add_argument("--judges-checked", action="store_true", help=argparse.SUPPRESS)
+    # The hidden tests always decide what is solved; the judges review each attempt beside them.
+    r.add_argument("--judge", nargs="?", const="default", metavar="MODEL",
+                   help="the LLM judges that review each attempt beside its hidden tests, which alone decide what is "
+                        "solved: 'none' for no judges and no judge cost; a judge's model id for that judge alone "
+                        "(default: every configured judge with a key here, and its chair when it has one; none without "
+                        "any judge key; on --resume, the run's own)")
     r.add_argument("--concurrency", type=int, default=runner.DEFAULT_CONCURRENCY,
                    help=f"attempts and checks at once (default {runner.DEFAULT_CONCURRENCY})")
     r.add_argument("--memory", type=int, default=4096, help="memory per sandbox in MiB (default 4096; on --resume, raises the run's size)")
@@ -235,12 +267,13 @@ def main(argv: list[str] | None = None) -> int:
     v.add_argument("--task", action="append")
     v.add_argument("--concurrency", type=int, default=runner.DEFAULT_CONCURRENCY)
     v.add_argument("--image", default=runner.DEFAULT_IMAGE)
+    v.add_argument("--judge", action="store_true", help="also have the judges' chair check that each request says enough to pass its tests")
     v.set_defaults(func=cmd_validate)
 
-    j = sub.add_parser("rejudge", help="grade a finished run again (new judge model or prompt) without re-running agents")
+    j = sub.add_parser("rejudge", help="review a finished run again (new judge model or prompt) without re-running agents")
     j.add_argument("job", type=Path)
-    j.add_argument("--judge", help="grade with this one judge from the panel (default: the whole panel)")
-    j.add_argument("--force", action="store_true", help="also regrade attempts this judge already graded")
+    j.add_argument("--judge", help="review with this one judge from the panel (default: every judge with a key here)")
+    j.add_argument("--force", action="store_true", help="also review attempts these judges already reviewed")
     j.add_argument("--concurrency", type=int, default=runner.DEFAULT_CONCURRENCY)
     j.add_argument("--models-config", type=Path, default=config.DEFAULT_MODELS)
     j.set_defaults(func=cmd_rejudge)

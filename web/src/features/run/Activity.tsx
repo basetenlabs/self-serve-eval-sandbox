@@ -24,7 +24,7 @@ export function useActivity(run: Run, labels: Record<string, string>) {
     const b = run.board;
     if (!b) return;
     const now = Date.now(), events: Event[] = [];
-    const knowledge = isKnowledge(run); // knowledge-work tasks have no check, and go by their titles
+    const knowledge = isKnowledge(run);
     const push = (e: Omit<Event, "id" | "at">) => primed.current && events.push({ ...e, id: next++, at: now });
     for (const row of b.rows) {
       const name = row.repo ? prName(row) : row.title, key = `check|${row.id}`;
@@ -80,7 +80,7 @@ export function Activity({ feed, colors, knowledge }: { feed: Event[]; colors: R
         </ol>
       ) : (
         <div className="bt-empty grid h-40 place-items-center px-6 text-center">
-          {knowledge ? "Events stream in here as models answer and the judges grade." : "Events stream in here as sandboxes boot, agents code and the judges grade."}
+          {knowledge ? "Events stream in here as models answer and the judges grade." : "Events stream in here as sandboxes boot, agents code and the hidden tests run."}
         </div>
       )}
     </Column>

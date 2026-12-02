@@ -18,10 +18,12 @@ export interface Model {
 export interface CatalogModel extends Model {
   missing?: string | null;
   default?: boolean;
+  /** Per attempt, counting the tries an attempt is likely to take (AppState.tries at most). */
   cost_per_attempt?: number;
   seconds_per_attempt?: number;
+  tries_per_attempt?: number;
   /** The same, from the most recent run over each set of repositories ("o/a,o/b", lower case) or "quick". */
-  by_scope?: Record<string, { cost_per_attempt: number; seconds_per_attempt: number }>;
+  by_scope?: Record<string, { cost_per_attempt: number; seconds_per_attempt: number; tries_per_attempt?: number }>;
 }
 
 export interface Checks {
@@ -32,14 +34,16 @@ export interface Checks {
   /** Whose GitHub login the `gh` CLI on this machine uses. */
   gh_login?: string | null;
   image: boolean;
-  judge: { label: string; chair?: string | null; effort?: string | null; ok: boolean; problem?: string | null };
 }
 
 export type Phase = "collecting" | "checking" | "running" | "judging" | "reporting" | "done" | "stopped" | "failed" | string;
 
-export type CheckStage = "sandboxes" | "setup" | "base" | "reference" | "passed" | "left-out" | "queued" | "stopped";
+export type CheckStage = "sandboxes" | "setup" | "base" | "reference" | "passed" | "left-out" | "queued" | "stopped" | "setup-wait";
 export type LiveStage = "sandboxes" | "setup" | "agent" | "tests" | "judge";
-export type CellStage = LiveStage | "solved" | "failed" | "invalid" | "queued" | "waiting" | "not-run" | "left-out";
+// An escalation run's cells also wait for a cheaper model ("cheaper"), and skip a model once a cheaper one solved the PR
+// ("not-needed").
+export type CellStage = LiveStage | "solved" | "failed" | "invalid" | "queued" | "waiting" | "not-run" | "left-out"
+  | "cheaper" | "not-needed";
 
 export interface Cell {
   model: string;
@@ -52,7 +56,12 @@ export interface Cell {
   cost?: number | null;
   diff?: { files: number; added: number; removed: number } | null;
   tests_passed?: boolean | null;
-  judge?: string | null;
+  /** The judges' review beside the tests, which alone decide solved: "pass", "fail", or "error" when they gave
+   * none, with its reason. Missing when no judge was asked. */
+  judge?: "pass" | "fail" | "error" | string | null;
+  judge_reason?: string | null;
+  /** The try this is, from the second on: live, the one running; finished, the last. */
+  try?: number;
 }
 
 export interface BoardRow {
@@ -63,6 +72,8 @@ export interface BoardRow {
   language: string;
   url?: string;
   lines?: number;
+  /** By changed lines: small (up to 100), medium (up to 400) or large. */
+  size?: "small" | "medium" | "large";
   check: { stage: CheckStage; why?: string; at?: string };
   cells: Cell[];
 }
@@ -70,7 +81,11 @@ export interface BoardRow {
 export interface Board {
   rows: BoardRow[];
   sandboxes: number;
+  /** Of those, the ones working out a repository's install and test commands. */
+  setup_sandboxes?: number;
   concurrency?: number | null;
+  /** Hosted: the places every run's attempts share, how many are taken and how many attempts wait for one. */
+  shared?: { held: number; waiting: number; limit: number } | null;
 }
 
 export interface RunSummary {
@@ -102,7 +117,6 @@ export interface Run {
   log?: string | null;
   lost: number;
   resumable: boolean;
-  /** "knowledge" for knowledge-work tasks; absent for pull requests. */
   kind?: string | null;
   /** On a private repository. */
   private?: boolean;
@@ -112,6 +126,58 @@ export interface Run {
   /** What Run again puts back in the form; null when it can't. */
   again?: Again | null;
   board?: Board;
+  /** "commands" while the run works out how to install and test a repository. */
+  step?: string | null;
+  /** The install and test commands each named repository ran with. */
+  commands?: Record<string, CommandsUsed>;
+  /** How working out each repository's commands went, try by try (repositories with none saved). */
+  setup?: Record<string, SetupProgress>;
+  /** An escalation run's models, cheapest first: each PR goes up to the next only when the ones below didn't solve it. */
+  ladder?: string[];
+}
+
+/** Working out a repository's install and test commands at the start of a run, as it goes. */
+export interface SetupProgress {
+  repo: string;
+  /** The pull request the tries run on. */
+  pr: number;
+  /** Tries it may take in all. */
+  of: number;
+  started_at: string;
+  finished_at?: string;
+  state: "working" | "done" | "failed";
+  /** What it's doing now, in a few words. */
+  now: string;
+  /** Why it stopped, when it failed. */
+  why?: string;
+  /** Sandboxes it holds now. */
+  sandboxes: number;
+  tries: SetupTry[];
+}
+
+export interface SetupTry {
+  n: number;
+  /** Who proposed the commands: "default", "guess" (read from its files) or the model's label. */
+  by: string;
+  setup: string;
+  started_at: string;
+  /** Where it stopped ("setup", "apply", "tests" or "sandbox"), or "passed"; absent while it runs. */
+  step?: string;
+  seconds?: number;
+  /** The line of its output that says why it failed. */
+  error?: string | null;
+}
+
+/** A repository's install and test commands in a run, and where they came from. */
+export interface CommandsUsed {
+  setup: string;
+  test: string;
+  /** given on the form or the command line; saved from an earlier run; the default; or worked out at the start. */
+  source: "given" | "saved" | "default" | "worked out";
+  proven_on?: { pr: number; commit?: string | null } | null;
+  tries?: number;
+  cost_usd?: number | null;
+  model?: string | null;
 }
 
 /** A run's pull requests, models and commands, to start the same run again. */
@@ -122,46 +188,62 @@ export interface Again {
   setup?: string | null;
   test?: string | null;
   models: string[];
+  /** The LLM judges switch as the run had it; missing on Run again links from before the switch. */
+  judges?: boolean;
+  /** Cheapest model first, as the run had it. */
+  escalate?: boolean;
+}
+
+/** The LLM judges switch, as the server works it out from the keys it has (pipeline.judges_offer). */
+export interface JudgesOffer {
+  /** Some judge has a key here; off and disabled otherwise. */
+  on: boolean;
+  judges: string[];
+  /** Who writes the final verdict; null when the judges left decide together. */
+  chair?: string | null;
+  left_out: string[];
+  /** One short line: who reviews, or why none can. */
+  note: string;
+  /** The judges' review of one attempt, in USD. */
+  cost_per_attempt: number;
 }
 
 export interface AppState {
   checks: Checks;
   models: CatalogModel[];
   runs: Run[];
-  /** `ready`: its tasks are collected, so it starts without a GitHub sign-in. */
-  quick: { tasks: number; repos: number; names?: string[]; ready?: boolean };
-  /** Which site this page is (`pr-eval serve --site`): coding work (merged pull requests) or knowledge work. */
+  /** `ready`: its tasks are collected, so it starts without reading GitHub. */
+  quick: { tasks: number; repos: number; names?: string[]; ready?: boolean; at_once?: number; sizes?: Partial<Record<"small" | "medium" | "large", number>> };
   site?: "coding" | "knowledge";
-  /** The knowledge-work site's sample, and each model's cost and time per answer from the latest run of it. */
   knowledge?: null | { tasks: number; categories: string[]; titles: string[]; items?: { id: string; title: string; category: string; request?: string; documents?: string[]; checklist?: string[] }[];
     estimates?: Record<string, { cost_per_attempt: number; seconds_per_attempt: number }> };
-  default_limit: number;
+  /** Tries per attempt a run started here gets: a try the model fails runs again, up to this many. */
+  tries?: number;
+  /** The LLM judges switch; missing from a server from before it. */
+  judges?: JudgesOffer;
   max_limit: number;
+  pr_size?: { lines: number; pasted_lines: number; files: number };
   /** Some run is going, anyone's: the page polls faster. */
   busy: boolean;
   /** Why you can't start a run now: your run is going, the most runs are, or a spending limit is reached. */
   blocked?: string | null;
   /** What your runs spent on models in the last 24 hours, and your limit, when there is one. */
   spend?: { spent: number; cap: number } | null;
-  github: GitHubAccount;
+  github: GitHubAccess;
+  /** Hosted, where people open the page (hosted/deploy.py's PR_EVAL_PUBLIC_ORIGIN, else its preview address). */
+  origin?: string | null;
   favorites: Favorite[];
   /** Hosted: you are an admin, so you see every run and the Access page. */
   admin?: boolean;
-  /** Zero data retention: the providers this page's models and judges call, those that keep nothing, the judges
-   * outside it (they read every answer), and whether pr-eval keeps transcripts (PR_EVAL_KEEP_TRANSCRIPTS). */
   retention?: { providers: string[]; zdr: string[]; judges_outside: string[]; transcripts: boolean };
 }
 
-/** Who reads GitHub for you. Hosted, `sign_in` offers your own GitHub sign-in; locally the `gh` CLI's login reads. */
-export interface GitHubAccount {
-  sign_in: boolean;
-  /** Hosted: the page reads public repositories itself, so only private ones need your sign-in. */
+/** Who reads GitHub. Hosted, the page reads public repositories only, with its own token, and nobody signs in
+ * with GitHub; locally the `gh` CLI's login reads. */
+export interface GitHubAccess {
+  hosted: boolean;
+  /** The page has its own token for public repositories. Hosted without one, only the quick sample runs. */
   public?: boolean;
-  login: string | null;
-  /** Where to choose which repositories the GitHub App may read. */
-  install?: string;
-  /** A sign-in waiting for you to enter its code on GitHub. */
-  device?: { user_code: string; verification_uri: string; interval: number };
 }
 
 /** A pull request saved for later, newest first. */
@@ -177,9 +259,9 @@ export interface RepoInfo {
   language?: string;
   private?: boolean;
   defaults?: boolean;
+  /** Commands an earlier run worked out for it. */
+  commands?: { setup: string; test: string; at?: string } | null;
   error?: string;
-  /** Where to add this repository to the GitHub App, when the person's sign-in can't read it yet. */
-  install?: string;
 }
 
 /** A pull request to pick, from /api/prs; `why` says why it can't be a task. */
@@ -249,6 +331,10 @@ export interface Summary {
   rebuilt_cost_attempts?: number;
   partial_cost_attempts?: number;
   judge_disagreements: number;
+  /** Tries over the valid attempts, and how many attempts each try solved ([on try 1, on try 2, ...]). */
+  tries?: number;
+  cost_per_try?: number | null;
+  solved_on?: number[];
 }
 
 export interface Task {
@@ -265,7 +351,6 @@ export interface Task {
   instruction?: string;
   reference_patch?: string | null;
   test_scope?: string | null;
-  /** A knowledge-work task: its category, the documents the model read and what the judges check. */
   category?: string;
   documents?: { name: string; text: string }[];
   checklist?: string[];
@@ -273,11 +358,26 @@ export interface Task {
 
 export type Outcome = "solved" | "failed" | "invalid";
 
+/** A try of an attempt that its model failed before the last one, in brief. */
+export interface EarlierTry {
+  try: number;
+  outcome: "failed";
+  started_at?: string | null;
+  finished_at?: string | null;
+  agent?: Trial["agent"];
+  diff?: Trial["diff"];
+  tests?: { passed?: boolean | null; summary?: string | null } | null;
+  judge?: { verdict?: string; reason?: string } | null;
+}
+
 export interface Trial {
   trial: string;
   task_id: string;
   model: string;
   attempt: number;
+  /** Set when the attempt took more than one try: the last one's number, and the ones before it. */
+  try?: number;
+  earlier_tries?: EarlierTry[];
   outcome: Outcome;
   invalid_reason?: string | null;
   /** Not scored: the step it failed at, why in one sentence, and the end of the log that shows it. */
@@ -312,6 +412,8 @@ export interface Vote {
   label?: string;
   verdict?: string;
   reason?: string;
+  /** What it found wrong, listed before its verdict; missing from reviews written before. */
+  problems?: string[];
   error?: string;
 }
 
@@ -329,12 +431,18 @@ export interface Report {
     created_at: string;
     kind?: string | null;
     attempts: number;
+    /** Tries per attempt; missing on runs from before tries, which had one. */
+    tries?: number;
     tasks?: string[];
+    /** "pi", or "claude-code" (every run from before Pi). */
+    harness?: string;
     harness_version?: string;
-    judge?: { model?: string; effort?: string; label?: string; panel?: { label: string }[]; chair?: { label: string } | null } | null;
+    /** `review`: the judges only review, beside the tests. Without it (runs from before), solved also needed their pass. */
+    judge?: { model?: string; effort?: string; label?: string; panel?: { label: string }[]; chair?: { label: string } | null; review?: boolean } | null;
     note?: string | null;
     status?: { phase?: string; detail?: string } | null;
     request?: { quick?: boolean; repos?: string[]; pulls?: Record<string, number[]> } | null;
+    commands?: Record<string, CommandsUsed>;
   };
   models: Model[];
   summary: Record<string, Summary>;
@@ -343,4 +451,32 @@ export interface Report {
   tasks: Task[];
   trials: Trial[];
   complete: boolean;
+  /** An escalation run's own figures (report.escalation); missing on every other run. */
+  escalation?: Escalation;
+}
+
+/** What an escalation run did: each PR went to the cheapest model first and up the ladder only while unsolved. */
+export interface Escalation {
+  /** The run's models, cheapest first. */
+  ladder: string[];
+  tasks: { task_id: string; solved_by: string | null; done: boolean; steps: { model: string; outcome: Outcome; invalid_reason?: string }[] }[];
+  /** PRs each model solved, and PRs that reached it. */
+  solved_by: Record<string, number>;
+  tried: Record<string, number>;
+  unsolved: number;
+  /** PRs whose climb ended on an attempt that wasn't scored. */
+  not_scored?: number;
+  /** PRs still going up the ladder (a stopped run, or one waiting on a lost attempt). */
+  remaining: number;
+  /** Every try of every attempt that ran; null when one isn't priced. */
+  cost_usd: number | null;
+  /** Every model on every PR: this run's attempts at their cost, plus an estimate for the ones it never ran. */
+  every_model: {
+    cost_usd: number | null;
+    estimated_usd: number | null;
+    estimated_attempts: number;
+    estimates: Record<string, { attempts: number; cost_per_attempt: number | null; source: "this run" | "earlier runs" | "prices" | null }>;
+  };
+  /** 1 - this run's cost / every model's; null until every PR has finished. */
+  saving: number | null;
 }

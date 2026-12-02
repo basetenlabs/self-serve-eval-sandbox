@@ -9,7 +9,8 @@ import { SITE_NAME } from "@/lib/site";
 import type { AppState } from "@/lib/types";
 
 /** The page frame: the app bar on the texture, the page's White surfaces, and a one-line footer. */
-export function Shell({ state, route, go, offline, children }: {
+export function Shell({ state, route, go, offline, children, canRequest }: {
+  canRequest: boolean;
   state: AppState | null;
   route: Route;
   go: (r: Route) => void;
@@ -32,8 +33,8 @@ export function Shell({ state, route, go, offline, children }: {
           {route.page === "run" && (
             <a href={href({ page: "run", id: route.id })} aria-current="page" className="crumb">{run?.title ?? route.id}</a>
           )}
-          {state?.admin && (
-            <Tip content="Who can sign in: admins, invited people and whole domains">
+          {(state?.admin || canRequest) && (
+            <Tip content="Request access for one email">
               <a href={href({ page: "access" })} aria-current={route.page === "access" ? "page" : undefined}>Access</a>
             </Tip>
           )}
@@ -52,7 +53,7 @@ export function Shell({ state, route, go, offline, children }: {
       <main className="ev-main">{children}</main>
       <footer className="bt-footnote ev-foot">
         <span>{SITE_NAME}</span>
-        {state && !state.github.sign_in && <span className="max-sm:hidden">Also from a terminal: <code>{state.site === "knowledge" ? "pr-eval run --knowledge" : "pr-eval run --quick"}</code></span>}
+        {state && !state.github.hosted && <span className="max-sm:hidden">Also from a terminal: <code>{state.site === "knowledge" ? "pr-eval run --knowledge" : "pr-eval run --quick"}</code></span>}
       </footer>
     </div>
   );
