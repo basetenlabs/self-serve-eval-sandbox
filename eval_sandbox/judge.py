@@ -235,6 +235,11 @@ def decide(panel: Panel, user: str, record: dict, system: str = SYSTEM, chair_pr
     return {**record, "error": f"{chair['label']} (chair): {chair['error']}"}
 
 
+def paid(verdict: dict) -> list[dict]:
+    return [vote for vote in [*(verdict.get("panel") or []), *([verdict["chair"]] if verdict.get("chair") else [])]
+            if vote.get("cost_usd") is not None or vote.get("input_tokens") is not None]
+
+
 def review(vote: dict) -> str:
     """One judge's review as the chair reads it: its verdict and reason, then each problem it listed."""
     if vote.get("error"):

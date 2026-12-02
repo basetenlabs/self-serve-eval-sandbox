@@ -967,9 +967,8 @@ def judge_attempt(judge: Panel, task: Task, patch: str, tests: dict, test_output
     started = time.monotonic()
     verdict = judge_mod.grade(judge, task, patch, tests, test_output)
     verdict["seconds"] = round(time.monotonic() - started, 1)
-    for vote in [*(verdict.get("panel") or []), *([verdict["chair"]] if verdict.get("chair") else [])]:
-        if vote.get("cost_usd") is not None or vote.get("input_tokens") is not None:  # it answered, so it was paid
-            charge(trial_dir, "judge", vote.get("model") or "", vote.get("cost_usd"))
+    for vote in judge_mod.paid(verdict):
+        charge(trial_dir, "judge", vote.get("model") or "", vote.get("cost_usd"))
     write_json(trial_dir / "judge.json", verdict)
     return verdict
 

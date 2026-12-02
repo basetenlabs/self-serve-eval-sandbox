@@ -17,7 +17,7 @@ from pathlib import Path
 
 from . import config, judge
 from .config import ROOT
-from .rundir import forget, now, write_json
+from .rundir import charge, forget, now, write_json
 
 DEFAULT_TASKS = ROOT / "configs" / "knowledge_tasks.toml"
 ANSWER_TIMEOUT = 300
@@ -249,6 +249,8 @@ def attempt(sample: Sample, task: Task, model: config.Model, number: int, job_di
         (folder / "prompt.md").write_text(f"{system}\n\n---\n\n{user}\n")
     clock = time.monotonic()
     got = answer(model, system, user)
+    if got.get("cost_usd") is not None or got.get("tokens"):
+        charge(folder, "call", model.key, got.get("cost_usd"))
     agent = {"seconds": round(time.monotonic() - clock, 1), "num_turns": 1, "tokens": got.get("tokens"),
              "cost_usd": got.get("cost_usd"), "cost_source": "api", "final_message": got.get("text"),
              "api_retries": got.get("retries"), "is_error": bool(got.get("error"))}
@@ -263,6 +265,8 @@ def attempt(sample: Sample, task: Task, model: config.Model, number: int, job_di
             (folder / "answer.md").write_text(got["text"] + "\n")
         write_json(live, {"stage": "judge", "started_at": started, "at": now()})
         verdict = grade(panel, task, got["text"], sample.context()) if panel else {"error": "no judges"}
+        for vote in judge.paid(verdict):
+            charge(folder, "judge", vote.get("model") or "", vote.get("cost_usd"))
         result["judge"] = verdict
         if verdict.get("error"):
             result.update(outcome="invalid", invalid_reason="judge-error", step="judge",

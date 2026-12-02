@@ -2,9 +2,10 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from eval_sandbox import knowledge, pipeline
-from eval_sandbox.config import Judge, Panel
+from eval_sandbox import app, knowledge, pipeline
+from eval_sandbox.config import Judge, Model, Panel
 
 
 class KnowledgeTest(unittest.TestCase):
@@ -61,6 +62,28 @@ class KnowledgeTest(unittest.TestCase):
                                     jobs_dir=Path(d)).meta
         self.assertEqual((meta["kind"], meta["backend"], meta["harness"], meta["tries"]), ("knowledge", "api", "api", 1))
         self.assertIs(meta["judge"]["review"], False)
+
+    def test_an_answer_and_its_judges_count_toward_the_spend_limits(self):
+        sample = knowledge.load(knowledge.DEFAULT_TASKS)
+        model = Model(key="m", label="M", kind="open", provider="baseten", model="m", effort="")
+        verdict = {"verdict": "pass", "reason": "ok",
+                   "panel": [{"model": "j1", "cost_usd": 0.02, "verdict": "pass"},
+                             {"model": "j2", "error": "no answer"}],
+                   "chair": {"model": "c", "cost_usd": 0.03, "verdict": "pass"}}
+        with tempfile.TemporaryDirectory() as d:
+            job = Path(d) / "k"
+            job.mkdir()
+            (job / "access.json").write_text(json.dumps({"owner": "a@example.com"}))
+            with mock.patch.object(knowledge, "answer", return_value={"text": "An answer.", "cost_usd": 0.01,
+                                                                      "tokens": {"input": 1, "output": 1}}), \
+                    mock.patch.object(knowledge, "grade", return_value=verdict):
+                knowledge.attempt(sample, sample.tasks[0], model, 1, job, Panel([Judge(model="j1")]))
+            ledger = [json.loads(line) for line in (job / "spend.jsonl").read_text().splitlines()]
+            self.assertEqual([(e["kind"], e["model"], e["usd"]) for e in ledger],
+                             [("call", "m", 0.01), ("judge", "j1", 0.02), ("judge", "c", 0.03)])
+            total, by_owner = app.spending([(job, {})])
+            self.assertAlmostEqual(total, 0.06)
+            self.assertAlmostEqual(by_owner["a@example.com"], 0.06)
 
     def test_knowledge_runs_dont_price_coding_attempts(self):
         with tempfile.TemporaryDirectory() as d:
