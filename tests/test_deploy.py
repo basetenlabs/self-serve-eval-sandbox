@@ -399,11 +399,11 @@ class BlaxelHost(unittest.TestCase):
     def test_on_blaxel_the_pages_runs_still_use_the_baseten_team_and_never_get_the_blaxel_key(self):
         from types import SimpleNamespace
         page = blaxel_host.Client("bl-secret", "tools-baseten")
-        runs = SimpleNamespace(key="baseten-sandbox-key", team="wxvl20q")
+        runs = SimpleNamespace(key="baseten-sandbox-key", team="team-one")
         with mock.patch.object(deploy, "HOST", "blaxel"), mock.patch.object(deploy, "CLIENT", page), \
                 mock.patch.object(deploy, "TRIALS", runs), mock.patch.object(deploy, "keychain", return_value=None):
             env = deploy.page_env({"BASETEN_API_KEY": "model-only"}, "https://page.example", "https://meter.example", 8766)
-        self.assertEqual((env["BASETEN_SANDBOX_API_KEY"], env["BASETEN_TEAM_ID"]), ("baseten-sandbox-key", "wxvl20q"))
+        self.assertEqual((env["BASETEN_SANDBOX_API_KEY"], env["BASETEN_TEAM_ID"]), ("baseten-sandbox-key", "team-one"))
         self.assertNotIn("bl-secret", json.dumps(env))
 
     def test_a_blaxel_sandbox_is_never_renewed(self):
