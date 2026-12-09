@@ -5,13 +5,15 @@ name: Deploy
 #
 #   a published release   production: both sites; the coding site at https://model-eval.baseten.co
 #   a push to main        staging: both sites
-#   a pull request        a preview of the coding site, commented on the pull request; deleted once it closes
+#   a pull request        a preview of the coding site, commented on the pull request; deleted once it closes.
+#                         It runs the pull request's own code, so it waits until a maintainer approves it in
+#                         internal-sites, and gets low-limit keys of its own, never production's
 #
-# Pull requests from forks get no preview: GitHub gives their workflows no secrets, and the deploy runs the
-# pull request's own code with real keys.
+# Pull requests from forks get no preview: GitHub gives their workflows no secrets.
 #
 # INTERNAL_SITES_DISPATCH_TOKEN: a fine-grained token with Actions read and write on basetenlabs/internal-sites
-# only, so it can start and follow that repository's deploy-eval workflow and nothing else.
+# only, so it can start and follow that repository's deploy-eval workflow and nothing else. Anyone who can push
+# a branch here can read it, so internal-sites checks every commit it is asked to deploy and trusts no caller.
 
 on:
   release:
@@ -56,12 +58,18 @@ jobs:
     needs: plan
     name: ${{ matrix.site }} ${{ matrix.target }}
     runs-on: ubuntu-latest
-    timeout-minutes: 130
+    # A preview waits for its approval, so give a person time to read it.
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.targets) }}
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
       - name: Start the deploy in internal-sites
         id: start
         env:
@@ -85,6 +93,17 @@ jobs:
           echo "id=$id" >> "$GITHUB_OUTPUT"
           echo "https://github.com/basetenlabs/internal-sites/actions/runs/$id"
 
+      - name: Say the preview waits for approval
+        if: github.event_name == 'pull_request' && github.event.action != 'closed'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          RUN: https://github.com/basetenlabs/internal-sites/actions/runs/${{ steps.start.outputs.id }}
+        run: |
+          .github/scripts/preview-comment.sh "**Preview waiting for approval** for commit ${SHA:0:7}. A maintainer reviews this pull request and approves the deploy in [internal-sites]($RUN)."
+
       - name: Follow it
         env:
           GH_TOKEN: ${{ secrets.INTERNAL_SITES_DISPATCH_TOKEN }}
@@ -104,27 +123,17 @@ jobs:
         if: always() && github.event_name == 'pull_request' && github.event.action != 'closed'
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
           NUMBER: ${{ github.event.pull_request.number }}
           URL: ${{ steps.url.outputs.url }}
           # The deploy's own run in internal-sites, or this one when it never started.
           RUN: ${{ steps.start.outputs.id && format('https://github.com/basetenlabs/internal-sites/actions/runs/{0}', steps.start.outputs.id) || format('{0}/{1}/actions/runs/{2}', github.server_url, github.repository, github.run_id) }}
           SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          marker="<!-- eval-preview -->"
           if [ -n "$URL" ]; then
-            body="$marker
-          **Preview:** $URL
+            .github/scripts/preview-comment.sh "**Preview:** $URL
 
           Commit ${SHA:0:7}. Sign in with your @baseten.co or @blaxel.ai Blaxel account. The preview is deleted when this pull request closes. ([deploy log]($RUN))"
           else
-            body="$marker
-          **Preview deploy failed** for commit ${SHA:0:7}. ([deploy log]($RUN))"
-          fi
-          body=$(printf '%s\n' "$body" | sed 's/^          //')
-          existing=$(gh api "repos/${{ github.repository }}/issues/$NUMBER/comments" --paginate \
-                       --jq ".[] | select(.body | startswith(\"$marker\")) | .id" | head -1)
-          if [ -n "$existing" ]; then
-            gh api -X PATCH "repos/${{ github.repository }}/issues/comments/$existing" -f body="$body" > /dev/null
-          else
-            gh api "repos/${{ github.repository }}/issues/$NUMBER/comments" -f body="$body" > /dev/null
+            .github/scripts/preview-comment.sh "**Preview deploy failed** for commit ${SHA:0:7}. ([deploy log]($RUN))"
           fi
