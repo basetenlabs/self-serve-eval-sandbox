@@ -1,0 +1,129 @@
+name: Deploy
+
+# The hosted page deploys from basetenlabs/internal-sites, which holds the keys (this repository is public).
+# This workflow only starts that deploy, follows it, and reports where it went:
+#
+#   a published release   production: both sites; the coding site at https://model-eval.baseten.co
+#   a push to main        staging: both sites
+#   a pull request        a preview of the coding site, commented on the pull request; deleted once it closes
+#
+# Pull requests from forks get no preview: GitHub gives their workflows no secrets, and the deploy runs the
+# pull request's own code with real keys.
+#
+# INTERNAL_SITES_DISPATCH_TOKEN: a fine-grained token with Actions read and write on basetenlabs/internal-sites
+# only, so it can start and follow that repository's deploy-eval workflow and nothing else.
+
+on:
+  release:
+    types: [published]
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: deploy-${{ github.event.pull_request.number || github.event_name }}
+  # A newer push to a pull request replaces its preview's pending deploy; main and releases deploy in order.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'closed' }}
+
+jobs:
+  plan:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    outputs:
+      targets: ${{ steps.plan.outputs.targets }}
+    steps:
+      - id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          ACTION: ${{ github.event.action }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          case "$EVENT" in
+            release)      targets='[{"target":"production","site":"coding"},{"target":"production","site":"knowledge"}]' ;;
+            push)         targets='[{"target":"staging","site":"coding"},{"target":"staging","site":"knowledge"}]' ;;
+            pull_request) if [ "$ACTION" = closed ]; then t="delete-pr-$NUMBER"; else t="pr-$NUMBER"; fi
+                          targets="[{\"target\":\"$t\",\"site\":\"coding\"}]" ;;
+          esac
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: plan
+    name: ${{ matrix.site }} ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 130
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.targets) }}
+    steps:
+      - name: Start the deploy in internal-sites
+        id: start
+        env:
+          GH_TOKEN: ${{ secrets.INTERNAL_SITES_DISPATCH_TOKEN }}
+          TARGET: ${{ matrix.target }}
+          SITE: ${{ matrix.site }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GH_TOKEN" ]; then echo "::error::secret INTERNAL_SITES_DISPATCH_TOKEN is not set"; exit 1; fi
+          title="Deploy eval $SITE $TARGET @ $SHA"
+          gh workflow run deploy-eval.yml -R basetenlabs/internal-sites -r main -f target="$TARGET" -f sha="$SHA" -f site="$SITE"
+          # The run takes a few seconds to appear; it carries the inputs in its title.
+          for _ in $(seq 1 30); do
+            id=$(gh run list -R basetenlabs/internal-sites -w deploy-eval.yml -e workflow_dispatch -L 20 \
+                   --json databaseId,displayTitle --jq "[.[] | select(.displayTitle == \"$title\")][0].databaseId // empty")
+            [ -n "$id" ] && break
+            sleep 4
+          done
+          [ -n "${id:-}" ] || { echo "::error::the deploy run did not start in internal-sites"; exit 1; }
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "https://github.com/basetenlabs/internal-sites/actions/runs/$id"
+
+      - name: Follow it
+        env:
+          GH_TOKEN: ${{ secrets.INTERNAL_SITES_DISPATCH_TOKEN }}
+        run: gh run watch "${{ steps.start.outputs.id }}" -R basetenlabs/internal-sites --exit-status --interval 30
+
+      - name: Read the address
+        id: url
+        if: success() && !startsWith(matrix.target, 'delete-')
+        env:
+          GH_TOKEN: ${{ secrets.INTERNAL_SITES_DISPATCH_TOKEN }}
+        run: |
+          gh run download "${{ steps.start.outputs.id }}" -R basetenlabs/internal-sites -n deploy-url -D out
+          echo "url=$(cat out/url.txt)" >> "$GITHUB_OUTPUT"
+          echo "Deployed ${{ matrix.site }} ${{ matrix.target }}: $(cat out/url.txt)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Comment on the pull request
+        if: always() && github.event_name == 'pull_request' && github.event.action != 'closed'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          URL: ${{ steps.url.outputs.url }}
+          RUN: https://github.com/basetenlabs/internal-sites/actions/runs/${{ steps.start.outputs.id }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          marker="<!-- eval-preview -->"
+          if [ -n "$URL" ]; then
+            body="$marker
+          **Preview:** $URL
+
+          Commit ${SHA:0:7}. Sign in with your @baseten.co or @blaxel.ai Blaxel account. The preview is deleted when this pull request closes. ([deploy log]($RUN))"
+          else
+            body="$marker
+          **Preview deploy failed** for commit ${SHA:0:7}. ([deploy log]($RUN))"
+          fi
+          body=$(printf '%s\n' "$body" | sed 's/^          //')
+          existing=$(gh api "repos/${{ github.repository }}/issues/$NUMBER/comments" --paginate \
+                       --jq ".[] | select(.body | startswith(\"$marker\")) | .id" | head -1)
+          if [ -n "$existing" ]; then
+            gh api -X PATCH "repos/${{ github.repository }}/issues/comments/$existing" -f body="$body" > /dev/null
+          else
+            gh api "repos/${{ github.repository }}/issues/$NUMBER/comments" -f body="$body" > /dev/null
+          fi

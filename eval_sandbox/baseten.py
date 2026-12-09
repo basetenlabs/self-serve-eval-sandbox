@@ -149,6 +149,13 @@ class Client:
             found = self.manage("GET", path)
         return found
 
+    def volume_attached(self, name: str) -> str | None:
+        """What the volume is attached to, or None."""
+        return self.manage("GET", f"/v1/sandboxes/volumes/{urllib.parse.quote(name)}", allow=(404,)).get("attached_to")
+
+    def delete_volume(self, name: str) -> None:
+        self.manage("DELETE", f"/v1/sandboxes/volumes/{urllib.parse.quote(name)}", allow=(404,))
+
     # --- Images ---------------------------------------------------------------------------------------
     def image_status(self, name: str) -> str | None:
         found = self.manage("GET", f"/v1/sandboxes/images/{urllib.parse.quote(name)}", allow=(404,))
