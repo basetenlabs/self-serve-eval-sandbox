@@ -106,7 +106,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NUMBER: ${{ github.event.pull_request.number }}
           URL: ${{ steps.url.outputs.url }}
-          RUN: https://github.com/basetenlabs/internal-sites/actions/runs/${{ steps.start.outputs.id }}
+          # The deploy's own run in internal-sites, or this one when it never started.
+          RUN: ${{ steps.start.outputs.id && format('https://github.com/basetenlabs/internal-sites/actions/runs/{0}', steps.start.outputs.id) || format('{0}/{1}/actions/runs/{2}', github.server_url, github.repository, github.run_id) }}
           SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           marker="<!-- eval-preview -->"
