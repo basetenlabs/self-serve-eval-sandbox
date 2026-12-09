@@ -316,6 +316,19 @@ class PageSandboxes(unittest.TestCase):
             self.assertFalse([name for name in settings if name.startswith("BL_") or "BLAXEL" in name])
 
 
+class QuickTasksOnTheVolume(unittest.TestCase):
+    def test_tasks_already_on_the_volume_are_not_collected_again(self):
+        names = [f"{repo.replace('/', '__')}-{n}" for repo, prs in deploy.tasks.sample(True).items() for n in prs]
+        sizes = "\n".join(f"{name} {100 + i} 1" for i, name in enumerate(names))
+        answers = iter(["\n".join(names), sizes])
+        with mock.patch.object(deploy, "run", lambda sandbox, command, timeout=300: next(answers)), \
+                mock.patch.object(deploy.tasks, "collect", side_effect=AssertionError("collected again")):
+            self.assertEqual(deploy.copy_quick_tasks({}), names[0])
+
+    def test_the_smoke_task_is_the_smallest_with_its_source(self):
+        self.assertEqual(deploy.smallest_task("a 50 0\nb 80 1\nc 60 1\n"), "c")
+
+
 blaxel_host = sys.modules["blaxel_host"]
 
 

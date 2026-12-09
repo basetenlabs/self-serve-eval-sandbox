@@ -343,12 +343,35 @@ def release_files() -> dict[str, bytes]:
     return out
 
 
+# Prints "<folder> <lines changed> <1 if it has its source archive>" for each task folder named after the first argument.
+TASK_SIZES = """import os, sys, tomllib
+root = sys.argv[1]
+for name in sys.argv[2:]:
+    meta = tomllib.load(open(os.path.join(root, name, "task.toml"), "rb"))
+    print(name, meta["task"]["lines_changed"], int(os.path.isfile(os.path.join(root, name, "environment", "source.tar.gz"))))
+"""
+
+
+def smallest_task(sizes: str) -> str:
+    """The task with the fewest changed lines among TASK_SIZES' lines, of those with a source archive."""
+    found = [(int(lines), name) for name, lines, source in (row.split() for row in sizes.splitlines() if row.strip())
+             if source == "1"]
+    if not found:
+        raise SystemExit("the quick sample has no task with a source archive to smoke-test")
+    return min(found)[1]
+
+
 def copy_quick_tasks(sandbox) -> str:
     """The quick sample's task folders, collected here first where missing (with the local `gh` login). On the
     page they let the quick sample run without reading GitHub: its runs only read them.
     Each holds its repository's source (about 200 MB for a large one), so only folders the page lacks go,
     one at a time. Returns the task with the fewest changed lines, which the smoke test runs."""
     have = set(run(sandbox, f"mkdir -p {APP}/tasks && cd {APP}/tasks && ls -d */task.toml 2>/dev/null | cut -d/ -f1 || true").split())
+    wanted = [f"{repo.replace('/', '__')}-{number}" for repo, prs in tasks.sample(True).items() for number in prs]
+    if wanted and set(wanted) <= have:
+        # Every task is there already: read their sizes on the volume rather than collecting them again here,
+        # which clones each repository (CI starts from nothing on every deploy).
+        return smallest_task(run(sandbox, f"/opt/venv/bin/python -c {shlex.quote(TASK_SIZES)} {APP}/tasks " + " ".join(wanted)))
     smallest, size = "", None
     for repo, prs in tasks.sample(True).items():
         for folder in tasks.collect(repo, prs=prs):
