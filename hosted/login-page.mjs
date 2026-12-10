@@ -6,7 +6,7 @@
 // previewMeta: crawlers never sign in, so this page is all they see. Passed to createSiteServer as `renderLogin`;
 // @blaxel/sign-in's own page is the reference for the hooks kept here (#signin, .btn-label, data-auth, data-next for
 // /auth/login.js, which hosted/login.js replaces so the button says Baseten while it works too). People still sign in
-// through Blaxel's sign-in page, where Baseten people choose Continue with Baseten. The look is the /baseten-design skill's (bt-* parts from /auth/baseten.css) set in Geist, with this
+// with their Baseten account on Baseten's own login page (site.config.mjs sets the Baseten provider). The look is the /baseten-design skill's (bt-* parts from /auth/baseten.css) set in Geist, with this
 // page's own parts in hosted/login-page.css (served as /auth/login.css by hosted/public.mjs, before sign-in).
 // The same files ship in every internal site; change them together.
 import { previewMeta } from '@blaxel/sign-in'

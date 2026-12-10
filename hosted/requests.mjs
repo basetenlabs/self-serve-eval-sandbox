@@ -1,5 +1,5 @@
 // "Request access" on the refused sign-in page: @blaxel/sign-in calls the hook below with the email
-// Blaxel verified (never one the person typed), once per email until it signs in. The hook emails
+// Baseten verified (never one the person typed), once per email until it signs in. The hook emails
 // each admin in the access file as it is right now, and nobody else: never the person asking.
 import { readFile } from 'node:fs/promises'
 import { checkAccessList } from '@blaxel/sign-in'
@@ -14,7 +14,7 @@ export function requestMessage({ origin, email, to, name = 'Eval Sandbox' }) {
     to,
     subject: `${name}: ${email} asked for access`,
     text: [
-      `${email} signed in to ${name} with a verified Blaxel account that isn't on the list, and asked for access.`,
+      `${email} signed in to ${name} with a verified Baseten account that isn't on the list, and asked for access.`,
       '',
       `Review the request: ${link}`,
       '',

@@ -5,13 +5,14 @@ a Baseten sandbox, behind a sign-in, for people who don't want to install anythi
 any of this to run pr-eval yourself. Its sign-in package, Blaxel's `@blaxel-ai/sign-in` (installed as
 `@blaxel/sign-in`), isn't public, so this folder can't be deployed outside Baseten as it is.
 
-- **Sign-in:** `server.mjs` is the only public door: "Sign in with Blaxel" in front of
+- **Sign-in:** `server.mjs` is the only public door: "Continue with Baseten" (Baseten's own login,
+  `login.baseten.co`) in front of
   `pr-eval serve` on 127.0.0.1. The page learns who is
   asking only from `X-Forwarded-Email`, which the sign-in server sets after dropping whatever the
   browser sent. A request that starts or stops a run must come from the site itself, and the page
   logs who sent it.
 - **Who may sign in:** the people `data/access.json` on the volume lists:
-  `{"admins": [], "emails": [], "domains": []}`. A verified Blaxel email gets in when it is an
+  `{"admins": [], "emails": [], "domains": []}`. A verified Baseten account email gets in when it is an
   admin, an invited address (any domain, Gmail too) or at exactly one of the internal domains (never a
   subdomain). Outside people get in one email address at a time: no request, approval or admin
   change adds a whole domain. The first start creates the file with

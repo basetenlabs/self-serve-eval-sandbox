@@ -52,6 +52,10 @@ another Keychain item for a key, e.g. OPENAI_API_KEY_KEYCHAIN_ITEM=my-openai-key
     PR_EVAL_ADMINS          optional: comma-separated emails of the first admins, used only when the volume
                             has no access list yet (the first deploy).
     PR_EVAL_ACCESS_OWNER    optional: one existing admin email allowed to grant outside access directly.
+    PR_EVAL_AUTH_CLIENT_ID, PR_EVAL_AUTH_CLIENT_SECRET
+                            optional: the site's OAuth client in Baseten's login, created by its admin. Without
+                            them the sign-in registers its own client, and people see an "unverified
+                            application" screen the first time they sign in.
     PR_EVAL_GITHUB_TOKEN    a fine-grained GitHub token with "Public repositories" read-only access and nothing
                             else (Keychain pr-eval-host-github-token). With it the page reads and runs public
                             repositories for everyone; without it, the page runs the quick sample only.
@@ -413,6 +417,15 @@ def mail_key() -> str | None:
     return keychain(item(name, service)) or os.environ.get(name)
 
 
+def auth_client_env(env=os.environ) -> dict[str, str]:
+    """The sign-in's OAuth client from Baseten's login, when its admin created one: both values or neither.
+    AUTH_CLIENT_PROVIDER says the client is Baseten's, so the sign-in never sends it anywhere else."""
+    client_id, secret = (env.get(name, "").strip() for name in ("PR_EVAL_AUTH_CLIENT_ID", "PR_EVAL_AUTH_CLIENT_SECRET"))
+    if bool(client_id) != bool(secret):
+        raise SystemExit("Set both PR_EVAL_AUTH_CLIENT_ID and PR_EVAL_AUTH_CLIENT_SECRET, or neither")
+    return {"AUTH_CLIENT_ID": client_id, "AUTH_CLIENT_SECRET": secret, "AUTH_CLIENT_PROVIDER": "baseten"} if client_id else {}
+
+
 def page_env(keys: dict[str, str], origin: str, meter: str, meter_port: int | None) -> dict[str, str]:
     """The page's process environment, which its runs inherit. With `meter_port`, it also serves the key meter."""
     # The key the page's runs create their trial sandboxes with, on Baseten wherever the page itself runs.
@@ -453,6 +466,7 @@ def start(sandbox, origin: str, meter: str, keys: dict[str, str], release: str) 
         sign_in_env["PR_EVAL_ADMINS"] = admins
     if owner := os.environ.get("PR_EVAL_ACCESS_OWNER"):
         sign_in_env["PR_EVAL_ACCESS_OWNER"] = owner
+    sign_in_env |= auth_client_env()
     name, service = ACCESS_TOKEN
     if token := keychain(item(name, service)) or os.environ.get(name):
         sign_in_env[name] = token

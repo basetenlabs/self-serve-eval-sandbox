@@ -46,18 +46,24 @@ async function serve(t, file, { ownerEmail, secret = randomBytes(32).toString('h
   }
 }
 
-test('a refused account gets the shared access instructions from sign-in 0.4.3', () => {
+test('a refused account gets the shared access instructions from sign-in 0.6.0', () => {
   const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url)))
-  assert.equal(pkg.dependencies['@blaxel/sign-in'], 'npm:@blaxel-ai/sign-in@0.4.3')
+  assert.equal(pkg.dependencies['@blaxel/sign-in'], 'npm:@blaxel-ai/sign-in@0.6.0')
   const html = renderLogin({
     brand: loadBrand(config.brand, fileURLToPath(new URL('./', import.meta.url))),
     policy: createPolicy({ ...config.access, file: join(tmpdir(), 'no-such-access.json'), log: quiet }),
     origin: 'http://localhost',
     state: { code: 'not_allowed', message: 'This account is not on the list.' },
-    blaxelSignOut: 'https://app.blaxel.ai/logout',
+    provider: { name: 'Baseten', app: 'https://app.baseten.co', signOut: 'https://app.baseten.co/logout' },
   })
   assert.match(html, /This account can&#39;t get in/)
   assert.match(html, /Ask an Eval Sandbox admin to add you\./)
+})
+
+test('people sign in with Baseten, through login.baseten.co', async () => {
+  const loaded = await loadConfig({ file: fileURLToPath(new URL('./site.config.mjs', import.meta.url)), env: { AUTH_STATE_DIR: tmpdir() }, log: quiet })
+  assert.equal(loaded.provider, 'baseten')
+  assert.equal(loaded.environment, 'baseten')
 })
 
 test('the knowledge-work site signs people in under its own name, line and link card', async () => {

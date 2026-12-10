@@ -1,4 +1,4 @@
-// The hosted eval page: "Sign in with Blaxel" (@blaxel/sign-in) in front of `pr-eval serve`.
+// The hosted eval page: "Continue with Baseten" (@blaxel/sign-in, Baseten provider) in front of `pr-eval serve`.
 //
 // `pr-eval serve` only answers 127.0.0.1, so this server is the one public door. A signed-in,
 // allowed person's requests reach the page with their email in X-Forwarded-Email (whatever the
