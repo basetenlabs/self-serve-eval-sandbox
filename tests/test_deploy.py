@@ -94,7 +94,8 @@ class SignInAcrossReleases(unittest.TestCase):
     def test_a_baseten_oauth_client_reaches_only_the_sign_in_and_says_it_is_baseten_s(self):
         started = []
         fake = mock.Mock(processes=lambda sandbox: [], start=lambda sandbox, name, **kw: started.append((name, kw)))
-        client = {"PR_EVAL_AUTH_CLIENT_ID": "client_01", "PR_EVAL_AUTH_CLIENT_SECRET": "s" * 40}
+        client = {"PR_EVAL_AUTH_CLIENT_ID": "client_01", "PR_EVAL_AUTH_CLIENT_SECRET": "s" * 40,
+                  "PR_EVAL_PUBLIC_ORIGIN": "https://eval.example"}
         with mock.patch.dict(os.environ, client), \
                 mock.patch.object(deploy, "CLIENT", fake), mock.patch.object(deploy, "serving"), \
                 mock.patch.object(deploy, "mail_key", return_value=None), mock.patch.object(deploy, "keychain", return_value=None):
@@ -107,9 +108,19 @@ class SignInAcrossReleases(unittest.TestCase):
                 self.assertFalse({"AUTH_CLIENT_ID", "AUTH_CLIENT_SECRET"} & set(env), "the page never gets the sign-in's client")
 
     def test_no_baseten_client_lets_the_sign_in_register_its_own_and_half_a_client_stops_the_deploy(self):
-        self.assertEqual(deploy.auth_client_env({}), {})
+        self.assertEqual(deploy.auth_client_env("https://eval.example", {}), {})
         with self.assertRaises(SystemExit):
-            deploy.auth_client_env({"PR_EVAL_AUTH_CLIENT_ID": "client_01"})
+            deploy.auth_client_env("https://eval.example", {"PR_EVAL_AUTH_CLIENT_ID": "client_01"})
+
+    def test_the_baseten_client_serves_only_the_public_address_it_was_registered_for(self):
+        # Baseten registered the client for https://model-eval.baseten.co/auth/callback only: staging, the
+        # knowledge site and a deploy still on its preview URL would send people to a callback it refuses.
+        client = {"PR_EVAL_AUTH_CLIENT_ID": "client_01", "PR_EVAL_AUTH_CLIENT_SECRET": "s" * 40}
+        public = {**client, "PR_EVAL_PUBLIC_ORIGIN": "https://model-eval.baseten.co/"}
+        with mock.patch("sys.stderr"):
+            self.assertEqual(deploy.auth_client_env("https://model-eval.baseten.co", public)["AUTH_CLIENT_ID"], "client_01")
+            self.assertEqual(deploy.auth_client_env("https://abc.preview.bl.run", public), {})
+            self.assertEqual(deploy.auth_client_env("https://abc.preview.bl.run", client), {})
 
 
 class SiteOrigin(unittest.TestCase):
