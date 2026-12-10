@@ -104,17 +104,14 @@ any of this to run pr-eval yourself. Its sign-in package, Blaxel's `@blaxel-ai/s
 
 Deploys run from CI, in [basetenlabs/internal-sites](https://github.com/basetenlabs/internal-sites)
 (`.github/workflows/deploy-eval.yml`), which holds the keys; this repository is public, so
-`.github/workflows/deploy.yml` here only starts that deploy, follows it and reports where it went:
+`.github/workflows/deploy.yml` here only starts that deploy and follows it:
 
 | When | What | Where |
 | --- | --- | --- |
 | A release is published (its commit must be on `main`) | both sites, with the full smoke test | `pr-eval-host` at https://model-eval.baseten.co, and `pr-eval-knowledge` |
 | A push to `main` | both sites, with the full smoke test | `pr-eval-staging` and `pr-eval-staging-knowledge` |
-| A pull request from a branch here | the coding site, without a smoke test, once a maintainer approves it; its address is commented on the pull request | `pr-eval-pr-<number>`, deleted when the pull request closes and after 7 days at most |
 
-Pull requests from forks get no preview. A preview runs the pull request's own code, so it waits for a
-maintainer to read the diff and approve it (environment `eval-preview-approval` in internal-sites), and it gets
-low-limit keys of its own, never production's. The page's own sandbox runs in Blaxel workspace `tools-baseten`
+Pull requests get no deploy: internal-sites deploys only commits on `main`. The page's own sandbox runs in Blaxel workspace `tools-baseten`
 (`--host blaxel`, `hosted/blaxel_host.py`), where application `model-eval` gives the coding site its fixed
 address; its runs' sandboxes stay in the Baseten team of `BASETEN_SANDBOX_API_KEY`. A Blaxel sandbox is not
 deleted after 7 days, so `--renew` does nothing there. The page's image is built with the Blaxel CLI (`bl push`)
