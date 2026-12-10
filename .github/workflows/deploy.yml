@@ -1,0 +1,62 @@
+name: Deploy
+
+# The hosted page deploys from basetenlabs/internal-sites, which holds the keys (this repository is public).
+# This workflow only starts that deploy and follows it:
+#
+#   a published release   production: both sites; the coding site at https://model-eval.baseten.co
+#   a push to main        staging: both sites
+#
+# INTERNAL_SITES_DISPATCH_TOKEN: a fine-grained token with Actions read and write on basetenlabs/internal-sites
+# only, so it can start and follow that repository's deploy-eval workflow and nothing else. internal-sites deploys
+# only commits on this repository's main, whoever asks.
+
+on:
+  release:
+    types: [published]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ github.event_name }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: ${{ matrix.site }} ${{ github.event_name == 'release' && 'production' || 'staging' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 130
+    strategy:
+      fail-fast: false
+      matrix:
+        site: [coding, knowledge]
+    steps:
+      - name: Start the deploy in internal-sites
+        id: start
+        env:
+          GH_TOKEN: ${{ secrets.INTERNAL_SITES_DISPATCH_TOKEN }}
+          TARGET: ${{ github.event_name == 'release' && 'production' || 'staging' }}
+          SITE: ${{ matrix.site }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GH_TOKEN" ]; then echo "::error::secret INTERNAL_SITES_DISPATCH_TOKEN is not set"; exit 1; fi
+          title="Deploy eval $SITE $TARGET @ $SHA"
+          gh workflow run deploy-eval.yml -R basetenlabs/internal-sites -r main -f target="$TARGET" -f sha="$SHA" -f site="$SITE"
+          # The run takes a few seconds to appear; it carries the inputs in its title.
+          for _ in $(seq 1 30); do
+            id=$(gh run list -R basetenlabs/internal-sites -w deploy-eval.yml -e workflow_dispatch -L 20 \
+                   --json databaseId,displayTitle --jq "[.[] | select(.displayTitle == \"$title\")][0].databaseId // empty")
+            [ -n "$id" ] && break
+            sleep 4
+          done
+          [ -n "${id:-}" ] || { echo "::error::the deploy run did not start in internal-sites"; exit 1; }
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "Deploy log: https://github.com/basetenlabs/internal-sites/actions/runs/$id" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Follow it
+        env:
+          GH_TOKEN: ${{ secrets.INTERNAL_SITES_DISPATCH_TOKEN }}
+        run: gh run watch "${{ steps.start.outputs.id }}" -R basetenlabs/internal-sites --exit-status --interval 30

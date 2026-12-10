@@ -41,9 +41,11 @@ class FakeSandboxes:
         self.calls.append("delete")
         self.box = None
 
-    def manage(self, method, path, body=None, allow=()):
+    max_age_days = 7
+
+    def volume_attached(self, name):
         self.attached_polls -= 1
-        return {"attached_to": deploy.SANDBOX} if self.attached_polls >= 0 else {}
+        return deploy.SANDBOX if self.attached_polls >= 0 else None
 
     def create(self, body):
         self.calls.append(("create", self.attached_polls))
@@ -312,6 +314,106 @@ class PageSandboxes(unittest.TestCase):
         self.assertNotIn("BASETEN_TEAM_ID", default_team)  # the key's own team
         for settings in (env, deploy.SECRETS):
             self.assertFalse([name for name in settings if name.startswith("BL_") or "BLAXEL" in name])
+
+
+class QuickTasksOnTheVolume(unittest.TestCase):
+    def test_tasks_already_on_the_volume_are_not_collected_again(self):
+        names = [f"{repo.replace('/', '__')}-{n}" for repo, prs in deploy.tasks.sample(True).items() for n in prs]
+        sizes = "\n".join(f"{name} {100 + i} 1" for i, name in enumerate(names))
+        answers = iter(["\n".join(names), sizes])
+        with mock.patch.object(deploy, "run", lambda sandbox, command, timeout=300: next(answers)), \
+                mock.patch.object(deploy.tasks, "collect", side_effect=AssertionError("collected again")):
+            self.assertEqual(deploy.copy_quick_tasks({}), names[0])
+
+    def test_the_smoke_task_is_the_smallest_with_its_source(self):
+        self.assertEqual(deploy.smallest_task("a 50 0\nb 80 1\nc 60 1\n"), "c")
+
+
+blaxel_host = sys.modules["blaxel_host"]
+
+
+class BlaxelHost(unittest.TestCase):
+    """The page's own sandbox on Blaxel: the deploy's Baseten-shaped requests become Blaxel's."""
+    BODY = {"name": "pr-eval-host", "image": "tools-baseten/sandbox/pr-eval-host-abc:latest", "memory": 8192,
+            "region": "us-pdx-1", "labels": {"app": "pr-eval-host"},
+            "ports": [{"name": "web", "protocol": "HTTP", "target": 3000}, {"name": "meter", "protocol": "HTTP", "target": 8766}],
+            "volumes": [{"name": "pr-eval-host-data", "mount_path": "/data", "read_only": False}],
+            "lifecycle": {"expiration_policies": [{"type": "TTL_IDLE", "value": "30d", "action": "DELETE"},
+                                                  {"type": "TTL_MAX_AGE", "value": "52w", "action": "DELETE"}]}}
+
+    def test_a_sandbox_request_keeps_its_image_ports_and_volume_and_drops_the_idle_policy(self):
+        # Blaxel's ttl-idle counts only standby changes as activity: a page running for weeks would be deleted.
+        body = blaxel_host.sandbox_body(self.BODY)
+        self.assertEqual(body["metadata"], {"name": "pr-eval-host", "labels": {"app": "pr-eval-host"}})
+        self.assertEqual(body["spec"]["runtime"]["ports"][1], {"name": "meter", "target": 8766, "protocol": "HTTP"})
+        self.assertEqual(body["spec"]["volumes"], [{"name": "pr-eval-host-data", "mountPath": "/data", "readOnly": False}])
+        self.assertEqual(body["spec"]["lifecycle"], {"expirationPolicies": [{"type": "ttl-max-age", "value": "52w", "action": "delete"}]})
+        self.assertNotIn("ttl", body["spec"]["runtime"])
+
+    def test_a_preview_copy_gets_its_ttl(self):
+        self.assertEqual(blaxel_host.sandbox_body({**self.BODY, "ttl": "7d"})["spec"]["runtime"]["ttl"], "7d")
+
+    def test_a_volume_size_is_given_in_megabytes(self):
+        self.assertEqual((blaxel_host.megabytes("30Gi"), blaxel_host.megabytes("512Mi")), (30720, 512))
+
+    def test_a_sandbox_reads_as_the_deploy_reads_a_baseten_one(self):
+        record = blaxel_host.sandbox_record({"metadata": {"name": "pr-eval-host", "url": "https://sbx.example",
+                                                          "createdAt": "2026-12-09T00:00:00Z"}, "status": "DEPLOYED"})
+        self.assertEqual((record["name"], record["status"], record["url"], record["created_at"]),
+                         ("pr-eval-host", "DEPLOYED", "https://sbx.example", "2026-12-09T00:00:00Z"))
+
+    def test_every_call_names_the_workspace_and_uses_the_key_as_is(self):
+        client = blaxel_host.Client("bl-key", "tools-baseten")
+        with mock.patch.object(blaxel_host.SandboxClient, "_send", return_value={}) as send:
+            client.manage("GET", "/sandboxes")
+        url, method = send.call_args.args
+        self.assertEqual((url, method), ("https://api.blaxel.ai/v0/sandboxes", "GET"))
+        self.assertEqual((send.call_args.kwargs["auth"], send.call_args.kwargs["headers"]),
+                         ("bl-key", {"X-Blaxel-Workspace": "tools-baseten"}))
+
+    def test_a_preview_is_made_only_when_missing(self):
+        client = blaxel_host.Client("bl-key", "tools-baseten")
+        calls = []
+
+        def manage(method, path, body=None, allow=()):
+            calls.append((method, path))
+            return {"status": 404} if method == "GET" else {"spec": {"url": "https://web.example/"}}
+        with mock.patch.object(client, "manage", manage):
+            self.assertEqual(client.preview("pr-eval-host", "web", 3000), "https://web.example")
+        self.assertEqual(calls, [("GET", "/sandboxes/pr-eval-host/previews/web"), ("POST", "/sandboxes/pr-eval-host/previews")])
+
+    def test_an_application_binds_the_sandbox_and_serves_the_domain_once_verified(self):
+        client = blaxel_host.Client("bl-key", "tools-baseten")
+        sent = []
+
+        def manage(method, path, body=None, allow=()):
+            sent.append((method, path, body))
+            return {} if method == "GET" else {"metadata": {"name": "model-eval"}}
+        with mock.patch.object(client, "manage", manage):
+            client.application("model-eval", "pr-eval-host", 3000, "us-pdx-1", domains=["model-eval.baseten.co"])
+        method, path, body = sent[-1]
+        self.assertEqual((method, path), ("PUT", "/applications/model-eval"))
+        self.assertEqual(body["spec"]["extensions"], {blaxel_host.BIND: {"sandbox": "pr-eval-host"}})
+        self.assertEqual(body["spec"]["urls"], [{"domain": "model-eval.baseten.co"}])
+
+    def test_on_blaxel_the_pages_runs_still_use_the_baseten_team_and_never_get_the_blaxel_key(self):
+        from types import SimpleNamespace
+        page = blaxel_host.Client("bl-secret", "tools-baseten")
+        runs = SimpleNamespace(key="baseten-sandbox-key", team="team-one")
+        with mock.patch.object(deploy, "HOST", "blaxel"), mock.patch.object(deploy, "CLIENT", page), \
+                mock.patch.object(deploy, "TRIALS", runs), mock.patch.object(deploy, "keychain", return_value=None):
+            env = deploy.page_env({"BASETEN_API_KEY": "model-only"}, "https://page.example", "https://meter.example", 8766)
+        self.assertEqual((env["BASETEN_SANDBOX_API_KEY"], env["BASETEN_TEAM_ID"]), ("baseten-sandbox-key", "team-one"))
+        self.assertNotIn("bl-secret", json.dumps(env))
+
+    def test_a_blaxel_sandbox_is_never_renewed(self):
+        fake = FakeSandboxes("DEPLOYED", attached_polls=0)
+        fake.box["created_at"] = "2020-01-01T00:00:00Z"  # years old: Baseten would recreate it
+        fake.max_age_days = None
+        with mock.patch.object(deploy, "CLIENT", fake), mock.patch.object(deploy, "busy", return_value=False):
+            _, _, _, created = deploy.host(renew=True)
+        self.assertFalse(created)
+        self.assertEqual(fake.calls, [])
 
 
 if __name__ == "__main__":

@@ -8,6 +8,12 @@
     .venv/bin/python hosted/deploy.py --site knowledge  the knowledge-work page, a site of its own: sandbox
                                                        pr-eval-knowledge, its own volume, link, sign-in and admins
     .venv/bin/python hosted/deploy.py --renew          recreate the sandbox when Baseten's 7-day limit is near
+    .venv/bin/python hosted/deploy.py --host blaxel    the page's own sandbox in Blaxel workspace BL_WORKSPACE
+                                                       (tools-baseten) with BL_API_KEY; --app/--domain give it a
+                                                       fixed address, --ttl and --no-smoke make a preview copy
+
+CI deploys it (hosted/README.md, "How it deploys"): basetenlabs/internal-sites runs this script with --host blaxel
+on a release, a push to main or a pull request here.
 
 Where it runs: Baseten Sandboxes, in the team of the sandbox key below, and so do its trials: the page's
 runs create their sandboxes in the same team, with the same key.
@@ -73,6 +79,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from eval_sandbox import app, baseten, pipeline, tasks, trace  # noqa: E402
 from eval_sandbox.config import keychain  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import blaxel_host  # noqa: E402
 REGION = "us-pdx-1"
 SANDBOX = "pr-eval-host"
 VOLUME = "pr-eval-host-data"
@@ -80,6 +89,11 @@ VOLUME_SIZE = "30Gi"
 IMAGE = "pr-eval-host"
 MEMORY = 8192
 SANDBOX_KEY = ("BASETEN_SANDBOX_API_KEY", "pr-eval-host-baseten-sandbox-key")
+# Where the page's own sandbox lives (--host): Baseten Sandboxes, or a Blaxel workspace, whose applications give
+# the page a fixed custom domain. Its runs' trial sandboxes are on Baseten either way, with SANDBOX_KEY.
+HOST = os.environ.get("PR_EVAL_HOST", "baseten")
+BLAXEL_KEY = ("BL_API_KEY", "model-eval-blaxel-api-key")
+BLAXEL_WORKSPACE = os.environ.get("BL_WORKSPACE", "tools-baseten")
 RENEW_AFTER_DAYS = 5  # Baseten deletes a sandbox 7 days after creation
 PORT = 3000
 PAGE_PORT = 8765
@@ -108,6 +122,7 @@ SMOKE_AGENT_SECONDS = 360
 SMOKE_TIMEOUT = 1800  # seconds for the whole attempt: sandboxes, install, agent, hidden tests
 SMOKE_OWNER = "deploy-smoke"
 SITE = "coding"
+TTL = ""  # --ttl: a lifetime for a preview copy, after which the platform deletes its sandbox
 KNOWLEDGE_SANDBOX = "pr-eval-knowledge"
 LABELS = {"app": "pr-eval-host"}
 # One team's sandboxes and one set of keys serve everyone: runs going at once, in all and per person, and what runs
@@ -165,18 +180,42 @@ def secrets() -> dict[str, str]:
 
 
 CLIENT: baseten.Client | None = None
+TRIALS: baseten.Client | None = None
+
+
+def baseten_client() -> baseten.Client:
+    name, service = SANDBOX_KEY
+    key = os.environ.get(name) or keychain(item(name, service))
+    if not key:
+        raise SystemExit(f"missing {name} (Keychain {item(name, service)}): a Baseten personal key or team creator "
+                         "service account key, which can mint sandbox tokens")
+    return baseten.Client(key, os.environ.get("BASETEN_TEAM_ID") or None)
 
 
 def client() -> baseten.Client:
+    """The client of the page's own sandbox: Baseten Sandboxes, or the Blaxel workspace (--host blaxel)."""
     global CLIENT
     if CLIENT is None:
-        name, service = SANDBOX_KEY
-        key = os.environ.get(name) or keychain(item(name, service))
-        if not key:
-            raise SystemExit(f"missing {name} (Keychain {item(name, service)}): a Baseten personal key or team creator "
-                             "service account key, which can mint sandbox tokens")
-        CLIENT = baseten.Client(key, os.environ.get("BASETEN_TEAM_ID") or None)
+        if HOST == "blaxel":
+            name, service = BLAXEL_KEY
+            key = os.environ.get(name) or keychain(item(name, service))
+            if not key:
+                raise SystemExit(f"missing {name} (Keychain {item(name, service)}): a service account key of Blaxel "
+                                 f"workspace {BLAXEL_WORKSPACE}")
+            CLIENT = blaxel_host.Client(key, BLAXEL_WORKSPACE)
+        else:
+            CLIENT = baseten_client()
     return CLIENT
+
+
+def trials() -> baseten.Client:
+    """The Baseten team the page's runs create their trial sandboxes in: the page's own on Baseten."""
+    global TRIALS
+    if HOST != "blaxel":
+        return client()
+    if TRIALS is None:
+        TRIALS = baseten_client()
+    return TRIALS
 
 
 def run(sandbox: dict, command: str, timeout: int = 300) -> str:
@@ -187,12 +226,15 @@ def run(sandbox: dict, command: str, timeout: int = 300) -> str:
 
 
 def image() -> str:
-    """The page's image, named by a hash of hosted/Dockerfile, built on Baseten when it isn't yet."""
+    """The page's image, named by a hash of hosted/Dockerfile, built where the page runs when it isn't yet."""
     dockerfile = (ROOT / "hosted" / "Dockerfile").read_bytes()
     name = f"{IMAGE}-{hashlib.sha256(dockerfile).hexdigest()[:10]}"
-    if client().image_status(name) == "BUILT":
+    if HOST == "blaxel":
+        if ref := client().image_ref(name):
+            return ref
+    elif client().image_status(name) == "BUILT":
         return f"sandbox/{name}:latest"
-    step(f"Building image {name} on Baseten (a few minutes, once)")
+    step(f"Building image {name} on {HOST.capitalize()} (a few minutes, once)")
     return client().build_image(name, {"Dockerfile": dockerfile}, memory=MEMORY)
 
 
@@ -205,7 +247,7 @@ def host(renew: bool = False):
         step(f"Sandbox {SANDBOX} is {sandbox['status']}; recreating it")
         delete(volume=False)
         sandbox = None
-    if sandbox and renew:
+    if sandbox and renew and client().max_age_days:  # a Blaxel sandbox has no age limit: nothing to renew
         age = (time.time() - datetime.fromisoformat(sandbox["created_at"].replace("Z", "+00:00")).timestamp()) / 86400
         if age < RENEW_AFTER_DAYS:
             print(f"sandbox {SANDBOX} is {age:.1f} days old; renewing after {RENEW_AFTER_DAYS}")
@@ -224,6 +266,7 @@ def host(renew: bool = False):
             "volumes": [{"name": VOLUME, "mount_path": "/data", "read_only": False}],
             "lifecycle": {"expiration_policies": [{"type": "TTL_IDLE", "value": "30d", "action": "DELETE"},
                                                   {"type": "TTL_MAX_AGE", "value": "52w", "action": "DELETE"}]},
+            **({"ttl": TTL} if TTL else {}),
         })
         ready(sandbox)
         created = True
@@ -300,12 +343,35 @@ def release_files() -> dict[str, bytes]:
     return out
 
 
+# Prints "<folder> <lines changed> <1 if it has its source archive>" for each task folder named after the first argument.
+TASK_SIZES = """import os, sys, tomllib
+root = sys.argv[1]
+for name in sys.argv[2:]:
+    meta = tomllib.load(open(os.path.join(root, name, "task.toml"), "rb"))
+    print(name, meta["task"]["lines_changed"], int(os.path.isfile(os.path.join(root, name, "environment", "source.tar.gz"))))
+"""
+
+
+def smallest_task(sizes: str) -> str:
+    """The task with the fewest changed lines among TASK_SIZES' lines, of those with a source archive."""
+    found = [(int(lines), name) for name, lines, source in (row.split() for row in sizes.splitlines() if row.strip())
+             if source == "1"]
+    if not found:
+        raise SystemExit("the quick sample has no task with a source archive to smoke-test")
+    return min(found)[1]
+
+
 def copy_quick_tasks(sandbox) -> str:
     """The quick sample's task folders, collected here first where missing (with the local `gh` login). On the
     page they let the quick sample run without reading GitHub: its runs only read them.
     Each holds its repository's source (about 200 MB for a large one), so only folders the page lacks go,
     one at a time. Returns the task with the fewest changed lines, which the smoke test runs."""
     have = set(run(sandbox, f"mkdir -p {APP}/tasks && cd {APP}/tasks && ls -d */task.toml 2>/dev/null | cut -d/ -f1 || true").split())
+    wanted = [f"{repo.replace('/', '__')}-{number}" for repo, prs in tasks.sample(True).items() for number in prs]
+    if wanted and set(wanted) <= have:
+        # Every task is there already: read their sizes on the volume rather than collecting them again here,
+        # which clones each repository (CI starts from nothing on every deploy).
+        return smallest_task(run(sandbox, f"/opt/venv/bin/python -c {shlex.quote(TASK_SIZES)} {APP}/tasks " + " ".join(wanted)))
     smallest, size = "", None
     for repo, prs in tasks.sample(True).items():
         for folder in tasks.collect(repo, prs=prs):
@@ -349,8 +415,8 @@ def mail_key() -> str | None:
 
 def page_env(keys: dict[str, str], origin: str, meter: str, meter_port: int | None) -> dict[str, str]:
     """The page's process environment, which its runs inherit. With `meter_port`, it also serves the key meter."""
-    # The key the page's runs create their trial sandboxes with: the deploy's own.
-    sandboxes = {"BASETEN_SANDBOX_API_KEY": client().key, **({"BASETEN_TEAM_ID": client().team} if client().team else {})}
+    # The key the page's runs create their trial sandboxes with, on Baseten wherever the page itself runs.
+    sandboxes = {"BASETEN_SANDBOX_API_KEY": trials().key, **({"BASETEN_TEAM_ID": trials().team} if trials().team else {})}
     env = {**keys, **sandboxes,
            "PR_EVAL_PUBLIC_REPOS_ONLY": "1", "APP_ORIGIN": origin, **LIMITS, **RETENTION,
            "PR_EVAL_METER_URL": meter, "HOME": "/data/home", "PYTHONUNBUFFERED": "1", "PR_EVAL_SITE": SITE}
@@ -711,7 +777,7 @@ def delete(volume: bool) -> None:
     # The volume stays attached for a few seconds after the sandbox is gone; a create that mounts it before then
     # fails with a 500 and leaves a FAILED sandbox (Nov 11 renew).
     for _ in range(100):
-        if not client().manage("GET", f"/v1/sandboxes/volumes/{VOLUME}", allow=(404,)).get("attached_to"):
+        if not client().volume_attached(VOLUME):
             break
         time.sleep(3)
     else:
@@ -719,7 +785,7 @@ def delete(volume: bool) -> None:
     if volume:
         for _ in range(60):
             try:
-                client().manage("DELETE", f"/v1/sandboxes/volumes/{VOLUME}", allow=(404,))
+                client().delete_volume(VOLUME)
                 print(f"deleted volume {VOLUME}")
                 return
             except baseten.SandboxError:  # still attached while the sandbox shuts down
@@ -727,8 +793,28 @@ def delete(volume: bool) -> None:
         raise SystemExit(f"could not delete volume {VOLUME}; try again in a minute")
 
 
+def publish(app: str, domain: str) -> None:
+    """Puts the page behind Blaxel application `app` (bound to its sandbox), and `domain` on it: registered
+    when missing, then served once its DNS records are in place and verified. Prints the records DNS needs
+    until then; the page moves to the domain by itself on the next deploy that finds it serving (site_origin)."""
+    bound = client().application(app, SANDBOX, PORT, REGION)
+    if not domain:
+        print(f"application {app} bound to {SANDBOX}: {json.dumps((bound.get('spec') or {}).get('urls') or [])}")
+        return
+    found = client().app_domain(app, domain, REGION)
+    spec = found.get("spec") or {}
+    if spec.get("status") == "verified":
+        client().application(app, SANDBOX, PORT, REGION, domains=[domain])
+        print(f"application {app} serves https://{domain}")
+        return
+    print(f"{domain} is {spec.get('status') or 'not verified'}: until DNS has these records, the page stays on its "
+          "preview address", file=sys.stderr)
+    for name, target in (spec.get("cnameRecords") or {}).items():
+        print(f"  CNAME {name} -> {target}", file=sys.stderr)
+
+
 def main() -> int:
-    global SANDBOX, VOLUME, SITE
+    global SANDBOX, VOLUME, SITE, HOST, TTL
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--seed", type=Path, nargs="*", default=[], help="finished runs to show on the hosted page")
     parser.add_argument("--delete", action="store_true", help="remove the hosted sandbox")
@@ -737,11 +823,24 @@ def main() -> int:
                         f"{RENEW_AFTER_DAYS}+ days old and no run is going (Baseten deletes it at 7); else do nothing")
     parser.add_argument("--name", help="another copy, pr-eval-<something>: its own sandbox, "
                         "volume (<name>-data), sign-in and previews")
+    parser.add_argument("--host", choices=["baseten", "blaxel"], default=HOST,
+                        help=f"where the page's own sandbox runs (default {HOST}, or PR_EVAL_HOST): Baseten Sandboxes, "
+                             f"or Blaxel workspace {BLAXEL_WORKSPACE} (BL_WORKSPACE). Runs' sandboxes stay on Baseten")
+    parser.add_argument("--ttl", default="", help="Blaxel only: delete the sandbox this long after it is created, "
+                        "e.g. 7d, for a pull request's preview copy")
+    parser.add_argument("--no-smoke", action="store_true", help="release without the smoke test's real attempt (a "
+                        "preview copy): the signed-out answers are still checked")
+    parser.add_argument("--app", default="", help="Blaxel only: the application that gives the page a fixed address")
+    parser.add_argument("--domain", default="", help="with --app: the custom domain the application serves")
     parser.add_argument("--site", choices=["coding", "knowledge"], default="coding",
                         help=f"which page: coding (merged pull requests) or knowledge (everyday written requests; "
                              f"sandbox {KNOWLEDGE_SANDBOX} unless --name says)")
     args = parser.parse_args()
-    SITE = args.site
+    SITE, HOST, TTL = args.site, args.host, args.ttl
+    if HOST != "blaxel" and (args.ttl or args.app):
+        raise SystemExit("--ttl and --app are for --host blaxel")
+    if args.domain and not args.app:
+        raise SystemExit("--domain needs --app")
     own, other = (KNOWLEDGE_SANDBOX, SANDBOX) if SITE == "knowledge" else (SANDBOX, KNOWLEDGE_SANDBOX)
     args.name = args.name or own
     if args.name == other:
@@ -756,7 +855,7 @@ def main() -> int:
         delete(args.volume)
         return 0
     keys = secrets()
-    step("Sandbox and previews on Baseten (trials run in the same team)")
+    step(f"Sandbox and previews on {HOST.capitalize()} (trials run on Baseten)")
     sandbox, preview, meter, created = host(renew=args.renew)
     origin = site_origin(preview)
     print(preview, meter)  # the line the hosted-sites watcher reads the preview address from
@@ -779,9 +878,10 @@ def main() -> int:
         step(f"Copying {len(args.seed)} run summaries")
         upload(sandbox, seed_files(args.seed, keys), APP)
     previous = live_release(sandbox)
-    step("Smoke test on the new release, before anyone gets it")
+    step("Smoke test on the new release, before anyone gets it" if not args.no_smoke else "No smoke test (--no-smoke)")
     try:
-        try_release(sandbox, release, keys, origin, task)
+        if not args.no_smoke:
+            try_release(sandbox, release, keys, origin, task)
     except SmokeFailed as exc:
         print(f"\nSMOKE TEST FAILED, not released: {exc}\nThe page stays on {previous or 'nothing (a new sandbox)'}.",
               file=sys.stderr)
@@ -793,8 +893,9 @@ def main() -> int:
         switch(sandbox, release)
         start(sandbox, origin, meter, keys, release)
         verify(origin, meter)
-        step("Smoke test on the live page")
-        smoke(sandbox, release, keys, origin, meter, task, "after")
+        if not args.no_smoke:
+            step("Smoke test on the live page")
+            smoke(sandbox, release, keys, origin, meter, task, "after")
     except (SmokeFailed, SystemExit, baseten.SandboxError) as exc:
         print(f"\nFAILED once live: {getattr(exc, 'code', None) or exc}", file=sys.stderr)
         if previous:
@@ -802,6 +903,12 @@ def main() -> int:
         return 1
     run(sandbox, f"rm -f {UNVERIFIED}")
     prune(sandbox)
+    if args.app:
+        step(f"Application {args.app}" + (f" and {args.domain}" if args.domain else ""))
+        publish(args.app, args.domain)
+    if out := os.environ.get("GITHUB_OUTPUT"):  # the deploy workflow reports the address on the pull request
+        with open(out, "a") as file:
+            file.write(f"url={origin}\n")
     print(f"\nOpen {origin}/ and sign in with a @baseten.co or @blaxel.ai Blaxel account.")
     return 0
 

@@ -100,7 +100,24 @@ any of this to run pr-eval yourself. Its sign-in package, Blaxel's `@blaxel-ai/s
   Until then the page says Claude and GPT calls, and the Claude and GPT judges, fall under that
   provider's own retention.
 
-## Deploy
+## How it deploys
+
+Deploys run from CI, in [basetenlabs/internal-sites](https://github.com/basetenlabs/internal-sites)
+(`.github/workflows/deploy-eval.yml`), which holds the keys; this repository is public, so
+`.github/workflows/deploy.yml` here only starts that deploy and follows it:
+
+| When | What | Where |
+| --- | --- | --- |
+| A release is published (its commit must be on `main`) | both sites, with the full smoke test | `pr-eval-host` at https://model-eval.baseten.co, and `pr-eval-knowledge` |
+| A push to `main` | both sites, with the full smoke test | `pr-eval-staging` and `pr-eval-staging-knowledge` |
+
+Pull requests get no deploy: internal-sites deploys only commits on `main`. The page's own sandbox runs in Blaxel workspace `tools-baseten`
+(`--host blaxel`, `hosted/blaxel_host.py`), where application `model-eval` gives the coding site its fixed
+address; its runs' sandboxes stay in the Baseten team of `BASETEN_SANDBOX_API_KEY`. A Blaxel sandbox is not
+deleted after 7 days, so `--renew` does nothing there. The page's image is built with the Blaxel CLI (`bl push`)
+when `hosted/Dockerfile` changes.
+
+## Deploy by hand
 
 ```sh
 (cd hosted && NODE_AUTH_TOKEN="$(gh auth token)" npm ci)                    # @blaxel/sign-in, from GitHub Packages
