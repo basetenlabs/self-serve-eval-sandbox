@@ -91,6 +91,26 @@ class SignInAcrossReleases(unittest.TestCase):
             owner = kw["env"].get("PR_EVAL_ACCESS_OWNER")
             self.assertEqual(owner, "owner@example.org" if name.startswith("pr-eval-sign-in") else None)
 
+    def test_a_baseten_oauth_client_reaches_only_the_sign_in_and_says_it_is_baseten_s(self):
+        started = []
+        fake = mock.Mock(processes=lambda sandbox: [], start=lambda sandbox, name, **kw: started.append((name, kw)))
+        client = {"PR_EVAL_AUTH_CLIENT_ID": "client_01", "PR_EVAL_AUTH_CLIENT_SECRET": "s" * 40}
+        with mock.patch.dict(os.environ, client), \
+                mock.patch.object(deploy, "CLIENT", fake), mock.patch.object(deploy, "serving"), \
+                mock.patch.object(deploy, "mail_key", return_value=None), mock.patch.object(deploy, "keychain", return_value=None):
+            deploy.start("box", "https://eval.example", "https://meter.example", {}, f"{deploy.RELEASES}/20261210-200000-aaaaaaa")
+        for name, kw in started:
+            env = kw["env"]
+            if name.startswith("pr-eval-sign-in"):
+                self.assertEqual((env["AUTH_CLIENT_ID"], env["AUTH_CLIENT_SECRET"], env["AUTH_CLIENT_PROVIDER"]), ("client_01", "s" * 40, "baseten"))
+            else:
+                self.assertFalse({"AUTH_CLIENT_ID", "AUTH_CLIENT_SECRET"} & set(env), "the page never gets the sign-in's client")
+
+    def test_no_baseten_client_lets_the_sign_in_register_its_own_and_half_a_client_stops_the_deploy(self):
+        self.assertEqual(deploy.auth_client_env({}), {})
+        with self.assertRaises(SystemExit):
+            deploy.auth_client_env({"PR_EVAL_AUTH_CLIENT_ID": "client_01"})
+
 
 class SiteOrigin(unittest.TestCase):
     PREVIEW = "https://abc.preview.example"
