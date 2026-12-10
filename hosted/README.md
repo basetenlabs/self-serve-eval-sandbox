@@ -21,9 +21,10 @@ any of this to run pr-eval yourself. Its sign-in package, Blaxel's `@blaxel-ai/s
   Signed-in staff at either internal domain can request access for one email address from
   **Access**. They give a reason and see the outcome for their own requests. Each person may submit
   five requests per hour. Admins can revoke access and manage internal admins.
-  Set `PR_EVAL_ACCESS_OWNER` at deploy time to one existing admin's verified email to enable
-  **Add directly** for that person when the approval worker is unavailable. Leave it unset to
-  disable direct grants. Changing the setting takes effect on the next deploy.
+  Set `PR_EVAL_ACCESS_OWNER` at deploy time to one or more existing admins' verified emails
+  (comma-separated) to enable **Add directly** for them, without waiting for the approval worker.
+  Each one must also be an admin in `access.json`. One invalid entry disables direct grants for
+  everyone. Leave it unset to disable direct grants. Changing the setting takes effect on the next deploy.
   Removing an entry asks for confirmation. For a domain, the dialog counts distinct signed-in
   addresses seen on the page since tracking began. The sign-in server keeps the domain and an
   address digest in `AUTH_STATE_DIR/visitors.sqlite`. Admins receive only the domain totals.

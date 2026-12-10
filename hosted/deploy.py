@@ -51,7 +51,7 @@ another Keychain item for a key, e.g. OPENAI_API_KEY_KEYCHAIN_ITEM=my-openai-key
                             the sign-in process only. PR_EVAL_MAIL_FROM sets the sender on its verified domain.
     PR_EVAL_ADMINS          optional: comma-separated emails of the first admins, used only when the volume
                             has no access list yet (the first deploy).
-    PR_EVAL_ACCESS_OWNER    optional: one existing admin email allowed to grant outside access directly.
+    PR_EVAL_ACCESS_OWNER    optional: existing admin emails (comma-separated) allowed to grant outside access directly.
     PR_EVAL_AUTH_CLIENT_ID, PR_EVAL_AUTH_CLIENT_SECRET
                             optional: the site's OAuth client in Baseten's login, created by its admin. Without
                             them the sign-in registers its own client, and people see an "unverified
