@@ -143,8 +143,19 @@ function decide(data, { id, status, decidedBy }, now) {
 
 const digest = value => createHash('sha256').update(value).digest()
 
+/**
+ * The admins allowed to add an outside email directly: `ownerEmail` is one email or a comma-separated
+ * list. One entry that isn't a valid email disables direct grants for everyone, so a typo never
+ * quietly hands the right to someone else.
+ */
+export function accessOwners(ownerEmail) {
+  const entries = (ownerEmail ?? '').split(',').map(entry => entry.trim()).filter(Boolean)
+  const owners = entries.map(normalizeEmail)
+  return owners.every(Boolean) ? new Set(owners) : new Set()
+}
+
 export function accessHandlers({ file, secret, visitors, ownerEmail, now = Date.now, log = console }) {
-  const owner = normalizeEmail(ownerEmail)
+  const owners = accessOwners(ownerEmail)
   const bearer = secret && digest('Bearer ' + secret)
   let queue = Promise.resolve()
   async function handle(req, res, work, afterSave) {
@@ -189,7 +200,7 @@ export function accessHandlers({ file, secret, visitors, ownerEmail, now = Date.
           return { enabled: !!bearer, requests: requests.reverse() }
         }
         if (!who || !data.admins.includes(who)) refuse(403, 'Only admins can manage the access list.')
-        const canGrantDirectly = who === owner
+        const canGrantDirectly = owners.has(who)
         if (body) {
           const entry = adminChange(data, body, who, canGrantDirectly, now())
           if (entry) {

@@ -221,13 +221,18 @@ test('a direct grant settles pending requests once and survives a late worker de
   assert.deepEqual((await api.get(owner)).body.emails, [])
 })
 
-test('a missing or invalid single owner disables direct grants', async t => {
+test('several owners can each grant directly; a missing or invalid list disables direct grants', async t => {
   const file = join(folder(t), 'access.json')
   await seedAccess(file, quiet, ADMINS)
-  for (const ownerEmail of [undefined, 'lead@baseten.co,lead@blaxel.ai']) {
+  const api = await serve(t, file, { ownerEmail: ' LEAD@BASETEN.CO , lead@blaxel.ai ' })
+  for (const owner of ['lead@baseten.co', 'lead@blaxel.ai']) {
+    assert.equal((await api.get(owner)).body.canGrantDirectly, true)
+    assert.equal((await api.post(owner, { list: 'emails', value: `guest-${owner.split('@')[0]}@example.org` })).status, 200)
+  }
+  for (const ownerEmail of [undefined, '', 'lead@baseten.co,not-an-email', 'lead@baseten.co;lead@blaxel.ai']) {
     const api = await serve(t, file, { ownerEmail })
     assert.equal((await api.get('lead@baseten.co')).body.canGrantDirectly, false)
-    assert.equal((await api.post('lead@baseten.co', { list: 'domains', value: 'example.org' })).status, 403)
+    assert.equal((await api.post('lead@baseten.co', { list: 'emails', value: 'late@example.org' })).status, 403)
   }
 })
 
