@@ -25,24 +25,38 @@ export function requestMessage({ origin, email, to, name = 'Eval Sandbox' }) {
   }
 }
 
+/** The Slack message for a refused person's request: their verified address and the same link. */
+export const slackRequestText = ({ origin, email, name = 'Eval Sandbox' }) =>
+  `${email} asked for access to ${name}: they signed in with a verified Baseten account that isn't on the list.\nAdd them: ${inviteLink(origin, email)}`
+
+/** The Slack message for a request staff submitted on the Access page. */
+export const slackStaffText = ({ origin, request, name = 'Eval Sandbox' }) =>
+  `${request.requestedBy} asked access to ${name} for ${request.target}.\nReason: ${request.reason}\nAdd them: ${inviteLink(origin, request.target)}`
+
 /**
- * The `requestAccess` hook for createSiteServer. `mailer.send({ to, subject, text })` delivers one
- * message. It throws when the access file can't be read, lists no admin, or no admin could be
- * reached, so the sign-in records nothing and the person can ask again.
+ * The `requestAccess` hook for createSiteServer. `mailer.send({ to, subject, text })` emails one admin and
+ * `slack.send({ text })` posts one message; either may be absent, not both. It throws when the access file
+ * can't be read or lists no admin (with no Slack to fall back on), or when nobody could be reached, so the
+ * sign-in records nothing and the person can ask again.
  */
-export function accessRequests({ file, origin, mailer, name, log = console }) {
+export function accessRequests({ file, origin, mailer, slack, name, log = console }) {
+  if (!mailer && !slack) throw new Error('accessRequests needs a mailer or a Slack notifier')
   return async ({ email }) => {
-    let admins
-    try {
-      admins = checkAccessList(JSON.parse(await readFile(file, 'utf8'))).admins
-    } catch (error) {
-      throw new Error(`the access file can't be read: ${error.message}`)
+    let admins = []
+    if (mailer) {
+      try {
+        admins = checkAccessList(JSON.parse(await readFile(file, 'utf8'))).admins
+      } catch (error) {
+        throw new Error(`the access file can't be read: ${error.message}`)
+      }
+      if (!admins.length && !slack) throw new Error('the access file lists no admin')
     }
-    if (!admins.length) throw new Error('the access file lists no admin')
-    const results = await Promise.allSettled(admins.map(to => mailer.send(requestMessage({ origin, email, to, name }))))
-    const failed = results.flatMap((result, i) => result.status === 'rejected' ? [`${admins[i]}: ${result.reason?.message ?? result.reason}`] : [])
-    for (const line of failed) log.warn?.(`[access] request email to ${line}`)
-    if (failed.length === admins.length) throw new Error('no admin could be emailed')
-    log.info?.(`[access] ${email} asked for access; emailed ${admins.length - failed.length} admin(s)`)
+    const targets = [...admins.map(to => [to, () => mailer.send(requestMessage({ origin, email, to, name }))])]
+    if (slack) targets.push(['Slack', () => slack.send({ text: slackRequestText({ origin, email, name }) })])
+    const results = await Promise.allSettled(targets.map(([, go]) => go()))
+    const failed = results.flatMap((result, i) => result.status === 'rejected' ? [`${targets[i][0]}: ${result.reason?.message ?? result.reason}`] : [])
+    for (const line of failed) log.warn?.(`[access] request notice to ${line}`)
+    if (failed.length === targets.length) throw new Error('no admin could be emailed or messaged')
+    log.info?.(`[access] ${email} asked for access; reached ${targets.length - failed.length} of ${targets.length} (admin emails, Slack)`)
   }
 }

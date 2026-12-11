@@ -10,7 +10,8 @@ import { createPolicy, createSiteServer, loadBrand, loadConfig, renderLogin } fr
 import { accessHandlers, SEED, seedAccess } from './access.mjs'
 import { visitorCounts } from './visitors.mjs'
 import { resendMailer } from './mailer.mjs'
-import { accessRequests, inviteLink } from './requests.mjs'
+import { accessRequests, inviteLink, slackStaffText } from './requests.mjs'
+import { slackNotifier } from './slack.mjs'
 import config from './site.config.mjs'
 
 const quiet = { info() {}, warn() {}, error() {} }
@@ -22,10 +23,10 @@ const folder = t => {
 }
 
 /** The admin API behind a plain HTTP server; the test names the signed-in person in a header. */
-async function serve(t, file, { ownerEmail, secret = randomBytes(32).toString('hex') } = {}) {
+async function serve(t, file, { ownerEmail, notify, secret = randomBytes(32).toString('hex') } = {}) {
   const visitors = visitorCounts(':memory:')
   t.after(() => visitors.close())
-  const access = accessHandlers({ file, secret, ownerEmail, visitors, log: quiet })
+  const access = accessHandlers({ file, secret, ownerEmail, notify, visitors, log: quiet })
   const server = createServer(async (req, res) => {
     const path = new URL(req.url, 'http://x').pathname
     if (await access.api(req, res, { path, session: { user: { email: req.headers['x-test-email'] } } }) === false) res.writeHead(404).end()
@@ -371,4 +372,73 @@ test('the Resend mailer sends one plain-text message per admin, and a refusal th
   status = 403
   await assert.rejects(mailer.send({ to: 'boss@baseten.co', subject: 's', text: 't' }), /Resend answered 403/)
   assert.throws(() => resendMailer({ from: 'x@y.io' }), /needs a key/)
+})
+
+test('a refused person\'s request reaches Slack, with or without the admin emails', async t => {
+  const file = join(folder(t), 'access.json')
+  writeFileSync(file, JSON.stringify({ admins: ['admin@baseten.co'] }))
+  const posted = [], sent = []
+  const slack = { send: async m => { posted.push(m.text) } }
+  await accessRequests({ file, origin: 'https://eval.example', slack, log: quiet })({ email: 'new@gmail.com' })
+  assert.equal(posted.length, 1)
+  assert.ok(posted[0].startsWith('new@gmail.com asked for access to Eval Sandbox'))
+  assert.ok(posted[0].includes('https://eval.example/#/access?invite=new%40gmail.com'))
+
+  // Both on: Slack down still emails the admin, and the request counts.
+  const mailer = { send: async m => { sent.push(m.to) } }
+  const down = { send: async () => { throw new Error('Slack answered 500') } }
+  await accessRequests({ file, origin: 'https://eval.example', mailer, slack: down, log: quiet })({ email: 'new@gmail.com' })
+  assert.deepEqual(sent, ['admin@baseten.co'])
+  // Slack alone, and down: the person can ask again.
+  await assert.rejects(accessRequests({ file, origin: 'https://eval.example', slack: down, log: quiet })({ email: 'new@gmail.com' }), /no admin could be emailed or messaged/)
+  // With Slack, an access file with no admin doesn't block the request.
+  writeFileSync(file, JSON.stringify({ admins: [] }))
+  await accessRequests({ file, origin: 'https://eval.example', mailer, slack, log: quiet })({ email: 'new@gmail.com' })
+  assert.equal(posted.length, 2)
+  assert.throws(() => accessRequests({ file, origin: 'https://eval.example' }), /needs a mailer or a Slack notifier/)
+})
+
+test('with a Slack notifier and no worker token, staff requests are open and each one is posted once', async t => {
+  const file = join(folder(t), 'access.json')
+  await seedAccess(file, quiet, ADMINS)
+  const notified = []
+  const api = await serve(t, file, { secret: null, notify: async request => { notified.push(request) } })
+  assert.equal((await api.request('staff@baseten.co')).body.enabled, true)
+  const r = await api.request('staff@baseten.co', { target: 'guest@partner.io', reason: 'Wants to try the eval' })
+  assert.equal(r.status, 200)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(notified.map(n => [n.target, n.requestedBy, n.status]), [['guest@partner.io', 'staff@baseten.co', 'pending']])
+  const text = slackStaffText({ origin: 'https://eval.example', request: notified[0] })
+  assert.ok(text.includes('staff@baseten.co asked access to Eval Sandbox for guest@partner.io'))
+  assert.ok(text.includes('Reason: Wants to try the eval'))
+  assert.ok(text.includes('#/access?invite=guest%40partner.io'))
+
+  // A refused submission posts nothing, and a failing notifier never fails a saved request.
+  assert.equal((await api.request('staff@baseten.co', { target: 'guest@partner.io', reason: 'again' })).status, 409)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(notified.length, 1)
+  const broken = await serve(t, file, { secret: null, notify: async () => { throw new Error('Slack answered 500') } })
+  assert.equal((await broken.request('staff@baseten.co', { target: 'other@partner.io', reason: 'Wants to try' })).status, 200)
+})
+
+test('without a worker token or a notifier, staff requests stay closed', async t => {
+  const file = join(folder(t), 'access.json')
+  await seedAccess(file, quiet, ADMINS)
+  const api = await serve(t, file, { secret: null })
+  assert.equal((await api.request('staff@baseten.co')).body.enabled, false)
+  assert.equal((await api.request('staff@baseten.co', { target: 'guest@partner.io', reason: 'r' })).status, 503)
+})
+
+test('the Slack notifier posts one JSON text message, and a refusal throws', async () => {
+  const calls = []
+  let status = 200
+  const fetcher = async (url, init) => { calls.push({ url, init }); return { ok: status < 300, status } }
+  const slack = slackNotifier({ webhook: 'https://hooks.slack.example/triggers/T/1', fetcher })
+  await slack.send({ text: 'hello' })
+  assert.equal(calls[0].url, 'https://hooks.slack.example/triggers/T/1')
+  assert.equal(calls[0].init.headers['Content-Type'], 'application/json')
+  assert.deepEqual(JSON.parse(calls[0].init.body), { text: 'hello' })
+  status = 400
+  await assert.rejects(slack.send({ text: 'hello' }), /Slack answered 400/)
+  assert.throws(() => slackNotifier({}), /needs a webhook URL/)
 })
