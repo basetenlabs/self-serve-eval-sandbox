@@ -13,7 +13,8 @@ import { day, plural } from "@/lib/format";
 const URL = "/api/admin/access";
 
 type ListName = "admins" | "emails" | "domains";
-type Access = { admins: string[]; emails: string[]; domains: string[]; you: string; canGrantDirectly: boolean; visitors: { since: string; counts: Record<string, number> }; error?: string };
+type Pending = { id: string; target: string; reason?: string; requestedBy?: string; requestedAt?: string };
+type Access = { admins: string[]; emails: string[]; domains: string[]; you: string; canGrantDirectly: boolean; pending?: Pending[]; visitors: { since: string; counts: Record<string, number> }; error?: string };
 
 const LISTS: { key: ListName; title: string; text: string; placeholder: string }[] = [
   { key: "admins", title: "Admins", text: "Internal staff who manage access and can see every run. The last admin must stay.", placeholder: "name@company.com" },
@@ -50,13 +51,60 @@ export function AccessPage({ invite, admin, canRequest }: { invite?: string; adm
         {access?.canGrantDirectly && <p className="ev-small mb-4">If approvals are unavailable, you can add an email directly. Access takes effect immediately.</p>}
         {error ? <Empty title="Not available">{error}</Empty>
           : !access ? <div className="bt-skeleton h-64" aria-busy />
-            : (
+            : (<>
+              <PendingRequests access={access} onChange={setAccess} />
               <div className="grid gap-12 lg:grid-cols-3 lg:gap-3">
                 {LISTS.map((list) => <List key={list.key} list={list} access={access} onChange={setAccess} />)}
               </div>
-            )}
+            </>)}
       </div>}
     </Surface>
+  );
+}
+
+/** Requests waiting for a decision. Access owners approve or deny each one; other admins only see them. */
+function PendingRequests({ access, onChange }: { access: Access; onChange: (a: Access) => void }) {
+  const [busy, setBusy] = React.useState<string | null>(null);
+  const [problem, setProblem] = React.useState<string | null>(null);
+  const pending = access.pending ?? [];
+  if (!pending.length) return null;
+
+  const decide = async (r: Pending, status: "approved" | "denied") => {
+    setBusy(r.id);
+    setProblem(null);
+    const res = await post<Access>(URL, { decide: r.id, status });
+    setBusy(null);
+    if (res.error) setProblem(`Couldn't ${status === "approved" ? "approve" : "deny"} ${r.target}. ${res.error}`);
+    else onChange(res);
+  };
+
+  return (
+    <div className="mb-12">
+      <Column heading="Pending requests" aside={<span className="label-xs text-muted-foreground">{plural(pending.length, "request", "requests")}</span>}>
+        <div className="grid content-start gap-4">
+          {!access.canGrantDirectly && <p className="ev-small">Only access owners can approve or deny requests.</p>}
+          {problem && <p role="alert" className="bt-notice error">{problem}</p>}
+          <ul className="border-t border-lightGrey2" aria-live="polite">
+            {pending.map((r) => (
+              <li key={r.id} className="flex flex-wrap items-center justify-between gap-3 border-b border-lightGrey2 py-3 text-[14px]">
+                <div className="grid min-w-0 gap-1">
+                  <span className="break-all font-mono text-[14px]">{r.target}</span>
+                  {r.reason && <span className="ev-small break-words">{r.reason}</span>}
+                  {(r.requestedBy || r.requestedAt) && <span className="ev-small">
+                    {r.requestedBy && <>Asked by {r.requestedBy}</>}{r.requestedBy && r.requestedAt && ", "}
+                    {r.requestedAt && <time dateTime={r.requestedAt}>{new Date(r.requestedAt).toLocaleString()}</time>}
+                  </span>}
+                </div>
+                {access.canGrantDirectly && <div className="flex gap-2">
+                  <Button type="button" disabled={busy !== null} onClick={() => void decide(r, "approved")}>Approve</Button>
+                  <Button type="button" variant="outline" disabled={busy !== null} onClick={() => void decide(r, "denied")}>Deny</Button>
+                </div>}
+              </li>
+            ))}
+          </ul>
+        </div>
+      </Column>
+    </div>
   );
 }
 
