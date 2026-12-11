@@ -37,6 +37,12 @@ any of this to run pr-eval yourself. Its sign-in package, Blaxel's `@blaxel-ai/s
   list on the next request. The deploy gives only the sign-in process `PR_EVAL_ACCESS_TOKEN` from
   the Mac Keychain item `pr-eval-host-access-token`. Without it, new submissions and worker access
   are disabled. Requests wait while the worker is offline.
+- **Slack notices:** with a Slack workflow webhook (`PR_EVAL_SLACK_WEBHOOK`, Keychain item
+  `pr-eval-host-slack-webhook`, sign-in process only), every new request is posted to Slack: a
+  refused person's "Request access" and a request staff submit on **Access**. The workflow (trigger
+  "From a webhook" with one `text` variable) decides who gets the message, so that changes without a
+  deploy. The message links to **Access** with the address filled in. With the webhook and no worker
+  token, staff can still submit, and an access owner approves with **Add directly**.
 - **Keys:** the page's process gets the judges' and models' keys, and the Baseten key its runs
   create their sandboxes with, in its environment when it starts. They are never written to the
   volume, the image or this repository.

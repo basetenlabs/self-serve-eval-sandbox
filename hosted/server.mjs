@@ -4,15 +4,17 @@
 // allowed person's requests reach the page with their email in X-Forwarded-Email (whatever the
 // browser sent in it is dropped first), and every write has already passed the exact-origin check.
 // /api/admin/access is answered here, not by the page: it edits who may sign in (access.mjs).
-// With a mail key (PR_EVAL_MAIL_API_KEY), the refused page offers "Request access", which emails
-// the admins (requests.mjs); without one it shows no button.
+// With a mail key (PR_EVAL_MAIL_API_KEY) or a Slack webhook (PR_EVAL_SLACK_WEBHOOK), the refused page offers
+// "Request access", which emails the admins and posts to Slack (requests.mjs); without either it shows no
+// button. With the webhook, requests staff submit on the Access page are posted to Slack too.
 import { mkdir, readdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { accessHandlers, seedAccess } from './access.mjs'
 import { visitorCounts } from './visitors.mjs'
 import { resendMailer } from './mailer.mjs'
-import { accessRequests } from './requests.mjs'
+import { accessRequests, slackStaffText } from './requests.mjs'
+import { slackNotifier } from './slack.mjs'
 import { baseHeaders, createSiteServer, listen, loadConfig, proxySite, runMain, stopOnSignals } from '@blaxel/sign-in'
 import { renderLogin } from './login-page.mjs'
 import { publicAssets, servePublicAssets } from './public.mjs'
@@ -64,8 +66,12 @@ runMain(async () => {
   if (config.policy.file) await seedAccess(config.policy.file)
   await mkdir(config.stateDir, { recursive: true, mode: 0o700 })
   const visitors = visitorCounts(join(config.stateDir, 'visitors.sqlite'))
+  const webhook = process.env.PR_EVAL_SLACK_WEBHOOK
+  delete process.env.PR_EVAL_SLACK_WEBHOOK
+  const slack = webhook ? slackNotifier({ webhook }) : undefined
   const access = config.policy.file && accessHandlers({
     file: config.policy.file, visitors, secret: process.env.PR_EVAL_ACCESS_TOKEN, ownerEmail: process.env.PR_EVAL_ACCESS_OWNER,
+    notify: slack && (request => slack.send({ text: slackStaffText({ origin: config.origin, request, name: shortName }) })),
   })
   delete process.env.PR_EVAL_ACCESS_TOKEN
   const app = async (req, res, ctx) => {
@@ -75,8 +81,9 @@ runMain(async () => {
   }
   const key = process.env.PR_EVAL_MAIL_API_KEY
   delete process.env.PR_EVAL_MAIL_API_KEY
-  const requestAccess = key && config.policy.file
-    ? accessRequests({ file: config.policy.file, origin: config.origin, name: shortName, mailer: resendMailer({ key, from: process.env.PR_EVAL_MAIL_FROM }) })
+  const mailer = key ? resendMailer({ key, from: process.env.PR_EVAL_MAIL_FROM }) : undefined
+  const requestAccess = (mailer || slack) && config.policy.file
+    ? accessRequests({ file: config.policy.file, origin: config.origin, name: shortName, mailer, slack })
     : undefined
   const server = await createSiteServer({ config, app, requestAccess, renderLogin: page => renderLogin({ ...page, source: SOURCE }) })
   server.once('close', () => visitors.close())

@@ -154,7 +154,11 @@ export function accessOwners(ownerEmail) {
   return owners.every(Boolean) ? new Set(owners) : new Set()
 }
 
-export function accessHandlers({ file, secret, visitors, ownerEmail, now = Date.now, log = console }) {
+/**
+ * `notify(request)`, when given, posts each request staff submit (Slack). Requests are open when the approval
+ * worker's token or `notify` is set; with only `notify`, an access owner approves with Add directly.
+ */
+export function accessHandlers({ file, secret, visitors, ownerEmail, notify, now = Date.now, log = console }) {
   const owners = accessOwners(ownerEmail)
   const bearer = secret && digest('Bearer ' + secret)
   let queue = Promise.resolve()
@@ -189,15 +193,15 @@ export function accessHandlers({ file, secret, visitors, ownerEmail, now = Date.
       if (path === REQUEST_PATH && !internal(who)) return send(res, 403, { error: 'Only internal staff can request access.' })
       if (path === REQUEST_PATH && req.method === 'HEAD') return send(res, 204)
       if (!['GET', 'POST'].includes(req.method)) return send(res, 405, { error: 'Use GET or POST.' })
-      let audit
+      let audit, submitted
       return handle(req, res, (data, body) => {
         if (path === REQUEST_PATH) {
           if (body) {
-            if (!bearer) refuse(503, 'Access requests are not set up yet.')
-            return submit(data, body, who, now())
+            if (!bearer && !notify) refuse(503, 'Access requests are not set up yet.')
+            return (submitted = submit(data, body, who, now()))
           }
           const requests = data.requests.filter(r => r.requestedBy === who || (r.decisionMethod === 'direct' && r.decidedBy === who))
-          return { enabled: !!bearer, requests: requests.reverse() }
+          return { enabled: !!bearer || !!notify, requests: requests.reverse() }
         }
         if (!who || !data.admins.includes(who)) refuse(403, 'Only admins can manage the access list.')
         const canGrantDirectly = owners.has(who)
@@ -209,7 +213,11 @@ export function accessHandlers({ file, secret, visitors, ownerEmail, now = Date.
           }
         }
         return { ...listsOf(data), you: who, canGrantDirectly, visitors: visitors.forDomains(data.domains) }
-      }, () => { if (audit) log.info?.(audit) })
+      }, () => {
+        if (audit) log.info?.(audit)
+        // The request is saved either way: a lost notice is logged, never a failed request.
+        if (submitted && notify) Promise.resolve().then(() => notify(submitted)).catch(error => log.warn?.(`[access] request notice: ${error.message}`))
+      })
     },
     // The sole machine endpoint, before cookie sign-in. Every other path stays with the site server.
     attach(server) {

@@ -49,6 +49,9 @@ another Keychain item for a key, e.g. OPENAI_API_KEY_KEYCHAIN_ITEM=my-openai-key
     PR_EVAL_MAIL_API_KEY    optional: a send-only Resend key (Keychain pr-eval-host-mail-api-key). With it the
                             refused sign-in page offers "Request access", which emails the admins; it reaches
                             the sign-in process only. PR_EVAL_MAIL_FROM sets the sender on its verified domain.
+    PR_EVAL_SLACK_WEBHOOK   optional: a Slack workflow webhook URL (Keychain pr-eval-host-slack-webhook). Each
+                            access request, from the refused page or the Access page, is posted to it; the
+                            workflow decides who gets it. It reaches the sign-in process only.
     PR_EVAL_ADMINS          optional: comma-separated emails of the first admins, used only when the volume
                             has no access list yet (the first deploy).
     PR_EVAL_ACCESS_OWNER    optional: existing admin emails (comma-separated) allowed to grant outside access directly.
@@ -161,6 +164,7 @@ SECRETS = {
 # Optional, and for the sign-in process only: without it the refused page has no "Request access".
 ACCESS_TOKEN = ("PR_EVAL_ACCESS_TOKEN", "pr-eval-host-access-token")
 MAIL_KEY = ("PR_EVAL_MAIL_API_KEY", "pr-eval-host-mail-api-key")
+SLACK_WEBHOOK = ("PR_EVAL_SLACK_WEBHOOK", "pr-eval-host-slack-webhook")
 # Optional: the page's own public-only GitHub token. Without it, the page runs the quick sample only.
 GITHUB_TOKEN = ("PR_EVAL_GITHUB_TOKEN", "pr-eval-host-github-token")
 MAIL_FROM = os.environ.get("PR_EVAL_MAIL_FROM", "Eval Sandbox <eval-sandbox@notifications.blaxel.ai>")
@@ -482,7 +486,11 @@ def start(sandbox, origin: str, meter: str, keys: dict[str, str], release: str) 
         sign_in_env[name] = token
     if key := mail_key():
         sign_in_env |= {MAIL_KEY[0]: key, "PR_EVAL_MAIL_FROM": MAIL_FROM}
-    print(f'"Request access": {"on" if key else "off (no " + MAIL_KEY[1] + ")"}')
+    name, service = SLACK_WEBHOOK
+    if hook := keychain(item(name, service)) or os.environ.get(name):
+        sign_in_env[name] = hook
+    print(f'"Request access": {"on" if key or hook else "off (no " + MAIL_KEY[1] + " or " + service + ")"}'
+          f', Slack notices: {"on" if hook else "off"}')
     client().start(sandbox, f"pr-eval-page-{stamp}", cwd=release, env=env,
                    command=f"sh -c 'mkdir -p /data/home && exec /opt/venv/bin/python -m eval_sandbox serve --no-open --port {PAGE_PORT} --jobs {APP}/jobs'")
     client().start(sandbox, f"pr-eval-sign-in-{stamp}", cwd=f"{release}/hosted", env=sign_in_env,
