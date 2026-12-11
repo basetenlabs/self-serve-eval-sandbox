@@ -104,6 +104,17 @@ function grantDirectly(data, list, entry, who, now) {
   for (const row of pending) recordDecision(data, row, 'approved', who, 'direct', at)
 }
 
+// An access owner approves or denies one pending request from the Access page. A request already
+// decided keeps its outcome, like a worker retry.
+function decideDirectly(data, { decide, status }, who, canGrantDirectly, now) {
+  if (!canGrantDirectly) refuse(403, 'Only access owners can approve or deny requests.')
+  if (!['approved', 'denied'].includes(status) || typeof decide !== 'string') refuse(400, 'Say which request and the decision.')
+  const row = data.requests.find(r => r.id === decide)
+  if (!row) refuse(404, 'Unknown request.')
+  if (row.status === 'pending') recordDecision(data, row, status, who, 'direct', new Date(now).toISOString())
+  return row
+}
+
 function submit(data, body, who, now) {
   if (typeof body.target !== 'string' || !body.target.trim()) refuse(400, 'Enter an email address.')
   const raw = body.target.trim()
@@ -205,14 +216,18 @@ export function accessHandlers({ file, secret, visitors, ownerEmail, notify, now
         }
         if (!who || !data.admins.includes(who)) refuse(403, 'Only admins can manage the access list.')
         const canGrantDirectly = owners.has(who)
-        if (body) {
+        if (body?.decide !== undefined) {
+          const row = decideDirectly(data, body, who, canGrantDirectly, now())
+          audit = `[access] ${who} ${row.status} the request for ${row.target}`
+        } else if (body) {
           const entry = adminChange(data, body, who, canGrantDirectly, now())
           if (entry) {
             const action = body.remove === true ? 'removed' : body.list === 'admins' ? 'added' : 'granted directly to'
             audit = `[access] ${who} ${action} ${entry} (${body.list})`
           }
         }
-        return { ...listsOf(data), you: who, canGrantDirectly, visitors: visitors.forDomains(data.domains) }
+        const pending = data.requests.filter(r => r.status === 'pending')
+        return { ...listsOf(data), you: who, canGrantDirectly, pending, visitors: visitors.forDomains(data.domains) }
       }, () => {
         if (audit) log.info?.(audit)
         // The request is saved either way: a lost notice is logged, never a failed request.

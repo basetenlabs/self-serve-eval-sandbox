@@ -442,3 +442,36 @@ test('the Slack notifier posts one JSON text message, and a refusal throws', asy
   await assert.rejects(slack.send({ text: 'hello' }), /Slack answered 400/)
   assert.throws(() => slackNotifier({}), /needs a webhook URL/)
 })
+
+test('access owners see pending requests and approve or deny each one from the Access page', async t => {
+  const file = join(folder(t), 'access.json')
+  await seedAccess(file, quiet, ADMINS)
+  const [owner, other] = ADMINS.PR_EVAL_ADMINS.split(',').map(s => s.trim())
+  const api = await serve(t, file, { ownerEmail: owner })
+  const policy = createPolicy({ file, log: quiet })
+  const yes = (await api.request(other, { target: 'yes@partner.io', reason: 'Trial' })).body
+  const no = (await api.request(other, { target: 'no@partner.io', reason: 'Trial' })).body
+  // Every admin sees what is waiting; only an owner can decide.
+  assert.deepEqual((await api.get(other)).body.pending.map(r => r.target), ['yes@partner.io', 'no@partner.io'])
+  assert.equal((await api.post(other, { decide: yes.id, status: 'approved' })).status, 403)
+  assert.equal(policy.check('yes@partner.io'), 'refused')
+
+  let r = await api.post(owner, { decide: yes.id, status: 'approved' })
+  assert.equal(r.status, 200)
+  assert.deepEqual(r.body.pending.map(p => p.target), ['no@partner.io'])
+  assert.ok(r.body.emails.includes('yes@partner.io'))
+  assert.equal(policy.check('yes@partner.io'), 'allowed')
+
+  r = await api.post(owner, { decide: no.id, status: 'denied' })
+  assert.deepEqual(r.body.pending, [])
+  assert.ok(!r.body.emails.includes('no@partner.io'))
+  assert.equal(policy.check('no@partner.io'), 'refused')
+  // A decision is final, and the requester sees who made it.
+  await api.post(owner, { decide: no.id, status: 'approved' })
+  assert.equal(policy.check('no@partner.io'), 'refused')
+  const mine = (await api.request(other)).body.requests
+  assert.deepEqual(mine.map(m => [m.target, m.status, m.decidedBy, m.decisionMethod]),
+    [['no@partner.io', 'denied', owner, 'direct'], ['yes@partner.io', 'approved', owner, 'direct']])
+  assert.equal((await api.post(owner, { decide: 'nope', status: 'denied' })).status, 404)
+  assert.equal((await api.post(owner, { decide: no.id, status: 'maybe' })).status, 400)
+})

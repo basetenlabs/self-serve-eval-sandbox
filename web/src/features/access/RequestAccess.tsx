@@ -84,7 +84,7 @@ export function RequestAccess({ invite }: { invite?: string }) {
                 <span className={`bt-badge ${statuses[r.status][1]}`}>{statuses[r.status][0]}</span>
               </div>
               {r.reason && <span className="ev-small break-words">{r.reason}</span>}
-              {r.decidedBy && <span className="ev-small break-words">{r.decisionMethod === "direct" ? "Added directly by" : "Reviewed via the approval worker by"} {r.decidedBy}</span>}
+              {r.decidedBy && <span className="ev-small break-words">{r.status === "denied" ? "Denied by" : r.decisionMethod === "direct" ? "Added directly by" : "Reviewed via the approval worker by"} {r.decidedBy}</span>}
               {when && <time className="ev-small" dateTime={when}>{new Date(when).toLocaleString()}</time>}
             </li>
           );
