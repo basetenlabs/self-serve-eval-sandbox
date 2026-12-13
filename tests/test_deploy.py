@@ -437,6 +437,12 @@ class BlaxelHost(unittest.TestCase):
         self.assertEqual((env["BASETEN_SANDBOX_API_KEY"], env["BASETEN_TEAM_ID"]), ("baseten-sandbox-key", "team-one"))
         self.assertNotIn("bl-secret", json.dumps(env))
 
+    def test_the_real_clients_say_how_old_their_sandbox_may_get(self):
+        # The renew reads it from the real clients, not only from FakeSandboxes.
+        from eval_sandbox import baseten
+        self.assertEqual(baseten.Client("key", "team").max_age_days, 7)
+        self.assertIsNone(blaxel_host.Client("bl-key", "workspace").max_age_days)
+
     def test_a_blaxel_sandbox_is_never_renewed(self):
         fake = FakeSandboxes("DEPLOYED", attached_polls=0)
         fake.box["created_at"] = "2020-01-01T00:00:00Z"  # years old: Baseten would recreate it

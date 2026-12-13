@@ -35,6 +35,8 @@ class SandboxError(RuntimeError):
 
 
 class Client:
+    max_age_days = 7  # Baseten deletes a sandbox this many days after creation; the deploy renews it before
+
     def __init__(self, api_key: str, team_id: str | None = None, api: str = API):
         if not api_key:
             raise SandboxError("A Baseten API key that can mint sandbox tokens is required.")
